@@ -25,6 +25,7 @@
   import ConfirmDialog from '../shared/ConfirmDialog.svelte'
   import ReportUseDialog, { type BackupMode } from './ReportUseDialog.svelte'
   import { reloadReview } from '../../lib/stores/reviewReload.svelte'
+  import { reviewPrefs } from '../../lib/stores/reviewPrefs.svelte'
   import Icon from '../shared/Icon.svelte'
   import { clearArrhythmiaRuns, getArrhythmiaRuns, markArrhythmiaRan } from '../../lib/stores/arrhythmiaRuns.svelte'
   import { channelLabel, fileRegistry } from '../../lib/stores/fileRegistry.svelte'
@@ -1192,10 +1193,9 @@
 
   // ---- Marking beats reviewed ---------------------------------------------
   // A beat counts as reviewed (looked at, no decision yet) once it has been
-  // looked at: selected for SEEN_AFTER_MS without moving on, or acted on (a
-  // flag removed, Unsure ticked; a decision marks it anyway). Clicking quickly
-  // through beats leaves them unreviewed.
-  const SEEN_AFTER_MS = 3000
+  // looked at: selected for the delay set in Settings (3 s by default) without
+  // moving on, or acted on (a flag removed, Unsure ticked; a decision marks it
+  // anyway). Clicking quickly through beats leaves them unreviewed.
 
   // Settles once the selected beat's channel is saved: the review actions
   // need the beats in the database.
@@ -1221,7 +1221,9 @@
     const ts = seenCandidate
     if (ts === null) return
     const channel = untrack(() => activeChannel)
-    const timer = setTimeout(() => void markSeenWhenSaved(ts, channel), SEEN_AFTER_MS)
+    // Changing the delay in Settings while a beat is selected restarts its wait.
+    const delayMs = reviewPrefs.seenAfterSeconds * 1000
+    const timer = setTimeout(() => void markSeenWhenSaved(ts, channel), delayMs)
     return () => clearTimeout(timer)
   })
 

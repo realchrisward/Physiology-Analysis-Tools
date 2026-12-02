@@ -5,7 +5,7 @@
   import { shouldIgnoreShortcut } from '../../lib/shortcuts'
   import type { CategoryUpdateResult, WindowBeat } from '../../lib/api/types'
   import Icon from '../shared/Icon.svelte'
-  import { formatEditTime } from '../../lib/format'
+  import { formatDecimal, formatEditTime } from '../../lib/format'
   import { CATEGORY_COLOR_VAR } from '../../lib/categories'
 
   // The 6 reassignable categories, exactly per `backend/categories.py`'s
@@ -364,7 +364,9 @@
 </script>
 
 <div class="beat-category-panel" data-testid="beat-category-panel">
-  <p class="beat-summary" data-testid="selected-beat-summary">Selected beat: t={beat.ts}s, HR {beat.hr}, RR {beat.rr}</p>
+  <p class="beat-summary" data-testid="selected-beat-summary">
+    Selected beat: t={formatDecimal(beat.ts)}s, HR {formatDecimal(beat.hr)}, RR {formatDecimal(beat.rr)}
+  </p>
   {#if beat.manual_added_at}
     <p class="manual-flag" data-testid="manual-beat-flag">
       <Icon name="plus" size={12} />

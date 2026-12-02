@@ -1,4 +1,15 @@
 /**
+ * A measured value rounded to at most `places` decimals, without trailing
+ * zeros ("12.3457", "75", "0.1"). A missing value (none before the first beat,
+ * for example) is shown as "–".
+ */
+export function formatDecimal(value: number | null | undefined, places = 4): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '–'
+  const rounded = Number(value.toFixed(places))
+  return String(rounded === 0 ? 0 : rounded)
+}
+
+/**
  * "24 Sep 2026, 14:32" in the viewer's locale and time zone, for an ISO
  * timestamp from the backend. An unreadable value is shown as it came rather
  * than as "Invalid Date".

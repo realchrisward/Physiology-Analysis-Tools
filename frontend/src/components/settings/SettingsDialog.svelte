@@ -18,6 +18,13 @@
     graphPrefs,
     setInitialWindowSeconds,
   } from '../../lib/stores/graphPrefs.svelte'
+  import {
+    DEFAULT_SEEN_AFTER_SECONDS,
+    MAX_SEEN_AFTER_SECONDS,
+    MIN_SEEN_AFTER_SECONDS,
+    reviewPrefs,
+    setSeenAfterSeconds,
+  } from '../../lib/stores/reviewPrefs.svelte'
 
   let { onClose }: { onClose: () => void } = $props()
 
@@ -28,9 +35,10 @@
     { mode: 'bw', label: 'Black & White', icon: 'contrast' },
   ]
 
-  type TabId = 'general' | 'appearance' | 'database'
+  type TabId = 'general' | 'review' | 'appearance' | 'database'
   const TABS: { id: TabId; label: string; icon: string }[] = [
     { id: 'general', label: 'General', icon: 'settings' },
+    { id: 'review', label: 'Review', icon: 'check-circle' },
     { id: 'appearance', label: 'Appearance', icon: 'monitor' },
     { id: 'database', label: 'Database', icon: 'folder' },
   ]
@@ -52,6 +60,25 @@
   function resetInitialWindow() {
     initialWindowInput = DEFAULT_INITIAL_WINDOW_SECONDS
     handleInitialWindowChange()
+  }
+
+  // Reviewed-after delay: applied as soon as a valid value is entered, like
+  // the graph window above. The wait for the beat selected now restarts.
+  let seenAfterInput: number | null = $state(reviewPrefs.seenAfterSeconds)
+  let seenAfterError: string | null = $state(null)
+
+  function handleSeenAfterChange() {
+    // An emptied field is not 0 (which means "as soon as it is selected").
+    if (seenAfterInput !== null && setSeenAfterSeconds(Number(seenAfterInput))) {
+      seenAfterError = null
+    } else {
+      seenAfterError = `Enter a value between ${MIN_SEEN_AFTER_SECONDS} and ${MAX_SEEN_AFTER_SECONDS} seconds.`
+    }
+  }
+
+  function resetSeenAfter() {
+    seenAfterInput = DEFAULT_SEEN_AFTER_SECONDS
+    handleSeenAfterChange()
   }
 
   // Single state value for the mount-time load, same "one clear state value"
@@ -435,6 +462,46 @@
               </label>
             </fieldset>
           {/if}
+        </div>
+      {:else if activeTab === 'review'}
+        <div class="tab-panel" data-testid="settings-panel-review" role="tabpanel">
+          <fieldset>
+            <legend>Reviewed beats</legend>
+            <div class="field">
+              <label for="seen-after-input">Mark a selected beat as reviewed after (seconds)</label>
+              <div class="inline-input">
+                <input
+                  id="seen-after-input"
+                  data-testid="seen-after-input"
+                  type="number"
+                  step="0.5"
+                  min={MIN_SEEN_AFTER_SECONDS}
+                  max={MAX_SEEN_AFTER_SECONDS}
+                  bind:value={seenAfterInput}
+                  onchange={handleSeenAfterChange}
+                />
+                <button
+                  type="button"
+                  class="btn"
+                  data-testid="seen-after-reset"
+                  disabled={reviewPrefs.seenAfterSeconds === DEFAULT_SEEN_AFTER_SECONDS && seenAfterError === null}
+                  onclick={resetSeenAfter}
+                >
+                  Reset to {DEFAULT_SEEN_AFTER_SECONDS}s
+                </button>
+              </div>
+            </div>
+            {#if seenAfterError}
+              <p data-testid="seen-after-error" class="text-danger">{seenAfterError}</p>
+            {/if}
+            <p class="field-group-note">
+              A beat you select counts as reviewed (looked at, no decision yet)
+              once it has stayed selected this long, so beats you click quickly
+              past stay unreviewed. Acting on a beat, such as ticking Unsure or
+              removing a flag, marks it reviewed straight away. Use 0 to mark
+              every beat you select.
+            </p>
+          </fieldset>
         </div>
       {:else if activeTab === 'appearance'}
         <div class="tab-panel" data-testid="settings-panel-appearance" role="tabpanel">
