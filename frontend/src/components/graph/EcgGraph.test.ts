@@ -15,6 +15,7 @@ import {
   resetForTesting as resetGraphPrefs,
   setInitialWindowSeconds,
 } from '../../lib/stores/graphPrefs.svelte'
+import { resetForTesting as resetGraphView, setShowFiltered } from '../../lib/stores/graphView.svelte'
 
 // Most tests here are about what happens after mount, so they open on the
 // whole (10 s) fixture recording with a single mount fetch. The opening
@@ -27,6 +28,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.useRealTimers()
   resetGraphPrefs()
+  resetGraphView()
 })
 
 function channelWindowResponse(overrides: Partial<Record<string, unknown>> = {}) {
@@ -766,7 +768,7 @@ describe('EcgGraph', () => {
   // reopened file's prior marks render immediately — this proves that seed
   // renders with no drag/interaction needed first, unlike every other mark
   // in this file's other tests, which all arrive via `addBadData`.
-  it('renders a mark from initialBadDataMarks immediately, without any drag interaction', () => {
+  it('renders a mark from initialBadDataMarks once the trace loads, without any drag interaction', async () => {
     const fetchMock = routedFetch()
     vi.stubGlobal('fetch', fetchMock)
 
@@ -778,7 +780,7 @@ describe('EcgGraph', () => {
       },
     })
 
-    expect(screen.getByTestId('bad-data-mark')).toBeInTheDocument()
+    expect(await screen.findByTestId('bad-data-mark')).toBeInTheDocument()
   })
 
   it('removes a bad-data mark via deleteBadData when Delete is pressed in its editor', async () => {
@@ -934,39 +936,61 @@ describe('EcgGraph', () => {
       }
     })
 
-    it('toggling a legend entry marks it inactive, and toggling again restores it', async () => {
+    it('a legend entry shows only its beats, then all but them, then everything', async () => {
       const fetchMock = routedFetch()
       vi.stubGlobal('fetch', fetchMock)
       render(EcgGraph, { props: { path: '/data/57.txt', channel: 'channel 1' } })
       await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
 
       const toggle = screen.getByTestId('legend-toggle-tachycardia_absolute')
+      const other = screen.getByTestId('legend-toggle-normal')
       expect(toggle.getAttribute('aria-pressed')).toBe('true')
 
+      // First click: only this type.
+      await fireEvent.click(toggle)
+      expect(toggle.getAttribute('aria-pressed')).toBe('true')
+      expect(other.getAttribute('aria-pressed')).toBe('false')
+      expect(other.className).toContain('legend-chip--inactive')
+      expect(screen.getByTestId('legend-filter-summary')).toHaveTextContent('Tachycardia')
+
+      // Second click: everything except this type.
       await fireEvent.click(toggle)
       expect(toggle.getAttribute('aria-pressed')).toBe('false')
       expect(toggle.className).toContain('legend-chip--inactive')
+      expect(other.getAttribute('aria-pressed')).toBe('true')
 
+      // Third click: everything again.
       await fireEvent.click(toggle)
       expect(toggle.getAttribute('aria-pressed')).toBe('true')
       expect(toggle.className).not.toContain('legend-chip--inactive')
+      expect(screen.queryByTestId('legend-filter-summary')).not.toBeInTheDocument()
     })
 
-    it('the review-state filter toggles which button is active', async () => {
+    it('the review row filters the same way, and the x or Show all undoes it', async () => {
       const fetchMock = routedFetch()
       vi.stubGlobal('fetch', fetchMock)
       render(EcgGraph, { props: { path: '/data/57.txt', channel: 'channel 1' } })
       await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
 
-      expect(screen.getByTestId('review-filter-all').className).toContain('btn-active')
+      const reviewed = screen.getByTestId('legend-toggle-reviewed')
+      const unreviewed = screen.getByTestId('legend-toggle-unreviewed')
 
-      await fireEvent.click(screen.getByTestId('review-filter-reviewed'))
-      expect(screen.getByTestId('review-filter-reviewed').className).toContain('btn-active')
-      expect(screen.getByTestId('review-filter-all').className).not.toContain('btn-active')
+      await fireEvent.click(reviewed)
+      expect(reviewed.getAttribute('aria-pressed')).toBe('true')
+      expect(unreviewed.getAttribute('aria-pressed')).toBe('false')
 
-      await fireEvent.click(screen.getByTestId('review-filter-unreviewed'))
-      expect(screen.getByTestId('review-filter-unreviewed').className).toContain('btn-active')
-      expect(screen.getByTestId('review-filter-reviewed').className).not.toContain('btn-active')
+      // Another entry moves the filter there.
+      await fireEvent.click(unreviewed)
+      expect(unreviewed.getAttribute('aria-pressed')).toBe('true')
+      expect(reviewed.getAttribute('aria-pressed')).toBe('false')
+
+      await fireEvent.click(screen.getByTestId('legend-clear-unreviewed'))
+      expect(reviewed.getAttribute('aria-pressed')).toBe('true')
+      expect(screen.queryByTestId('legend-filter-summary')).not.toBeInTheDocument()
+
+      await fireEvent.click(unreviewed)
+      await fireEvent.click(screen.getByTestId('legend-show-all'))
+      expect(reviewed.getAttribute('aria-pressed')).toBe('true')
     })
   })
 
@@ -999,8 +1023,12 @@ describe('buildBeatAlignedData', () => {
   // uPlot-internals-free way to verify "the plot receives one
   // distinguishable marker point per (category, reviewed-state) bucket",
   // without reaching into a live chart instance.
-  function bucketY(result: ReturnType<typeof buildBeatAlignedData>, category: string, reviewed: boolean) {
-    return result.markerY[`${category}|${reviewed ? 'reviewed' : 'unreviewed'}`]
+  function bucketY(
+    result: ReturnType<typeof buildBeatAlignedData>,
+    category: string,
+    level: 'unreviewed' | 'reviewed' | 'decided',
+  ) {
+    return result.markerY[`${category}|${level}`]
   }
 
   it('merges the channel waveform with beat markers into a shared x-axis', () => {
@@ -1036,11 +1064,11 @@ describe('buildBeatAlignedData', () => {
     // Every marker sits on the shared lane height, whatever the trace does
     // at that timestamp.
     const L = MARKER_LANE_Y
-    expect(bucketY(result, 'tachycardia_absolute', false)).toEqual([null, L, null, null])
-    expect(bucketY(result, 'normal', false)).toEqual([null, null, L, null])
-    expect(bucketY(result, 'unevaluated', false)).toEqual([null, null, null, L])
+    expect(bucketY(result, 'tachycardia_absolute', 'unreviewed')).toEqual([null, L, null, null])
+    expect(bucketY(result, 'normal', 'unreviewed')).toEqual([null, null, L, null])
+    expect(bucketY(result, 'unevaluated', 'unreviewed')).toEqual([null, null, null, L])
     // Every other bucket stays entirely null for this fixture.
-    expect(bucketY(result, 'prem_beat', false)).toEqual([null, null, null, null])
+    expect(bucketY(result, 'prem_beat', 'unreviewed')).toEqual([null, null, null, null])
   })
 
   it('picks the primary category by fixed priority when multiple flags are set', () => {
@@ -1055,21 +1083,23 @@ describe('buildBeatAlignedData', () => {
     ]
     const result = buildBeatAlignedData([0, 1], [0, 9], beats)
 
-    expect(bucketY(result, 'bradycardia_absolute', false)).toEqual([null, MARKER_LANE_Y])
-    expect(bucketY(result, 'tachycardia_absolute', false)).toEqual([null, null])
+    expect(bucketY(result, 'bradycardia_absolute', 'unreviewed')).toEqual([null, MARKER_LANE_Y])
+    expect(bucketY(result, 'tachycardia_absolute', 'unreviewed')).toEqual([null, null])
   })
 
-  it('splits reviewed beats into the reviewed bucket, separate from unreviewed', () => {
+  it('splits beats by review level: decided, looked at, unreviewed', () => {
     const beats: WindowBeat[] = [
       beat({ ts: 1, r_amplitude: 5, any_arrhythmia: true, prem_beat: true, review_state: 'confirmed' }),
       beat({ ts: 2, r_amplitude: 6, any_arrhythmia: false, review_state: 'unreviewed' }),
+      beat({ ts: 3, r_amplitude: 7, any_arrhythmia: false, review_state: 'reviewed' }),
     ]
-    const result = buildBeatAlignedData([0, 1, 2], [0, 21, 22], beats)
+    const result = buildBeatAlignedData([0, 1, 2, 3], [0, 21, 22, 23], beats)
 
-    expect(bucketY(result, 'prem_beat', true)).toEqual([null, MARKER_LANE_Y, null])
-    expect(bucketY(result, 'prem_beat', false)).toEqual([null, null, null])
-    expect(bucketY(result, 'normal', false)).toEqual([null, null, MARKER_LANE_Y])
-    expect(bucketY(result, 'normal', true)).toEqual([null, null, null])
+    expect(bucketY(result, 'prem_beat', 'decided')).toEqual([null, MARKER_LANE_Y, null, null])
+    expect(bucketY(result, 'prem_beat', 'unreviewed')).toEqual([null, null, null, null])
+    expect(bucketY(result, 'normal', 'unreviewed')).toEqual([null, null, MARKER_LANE_Y, null])
+    expect(bucketY(result, 'normal', 'reviewed')).toEqual([null, null, null, MARKER_LANE_Y])
+    expect(bucketY(result, 'normal', 'decided')).toEqual([null, null, null, null])
   })
 
   it('marks only the selected beat in selectedY, by exact ts', () => {
@@ -1093,7 +1123,7 @@ describe('buildBeatAlignedData', () => {
     const result = buildBeatAlignedData([0, 1, 2], [1, 2, 3], [])
     expect(result.xs).toEqual([0, 1, 2])
     expect(result.channelY).toEqual([1, 2, 3])
-    expect(bucketY(result, 'normal', false)).toEqual([null, null, null])
+    expect(bucketY(result, 'normal', 'unreviewed')).toEqual([null, null, null])
   })
 
   it('marks only rejected beats in rejectedY, leaving normal/unreviewed beats null', () => {
@@ -1105,9 +1135,9 @@ describe('buildBeatAlignedData', () => {
     const result = buildBeatAlignedData([0, 1, 2, 3], [0, 41, 42, 43], beats)
 
     expect(result.rejectedY).toEqual([null, MARKER_LANE_Y, null, null])
-    // A rejected beat still buckets as 'normal' (reviewed) for its own
-    // color/shape marker — the overlay is additive, not a replacement.
-    expect(bucketY(result, 'normal', true)).toEqual([null, MARKER_LANE_Y, null, null])
+    // A rejected beat still buckets as a solid (decided) 'normal' marker —
+    // the slash overlay is additive, not a replacement.
+    expect(bucketY(result, 'normal', 'decided')).toEqual([null, MARKER_LANE_Y, null, null])
   })
 })
 
@@ -1154,13 +1184,13 @@ describe('EcgGraph beat-of-interest navigation', () => {
     await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(before + 2))
   }
 
-  it('shows the total count in the legend', async () => {
+  it('shows how many beats are flagged before the first step', async () => {
     const fetchMock = routedFetch()
     vi.stubGlobal('fetch', fetchMock)
 
     await renderWithBeatsOfInterest(fetchMock)
 
-    expect(screen.getByTestId('legend-beats-of-interest-count')).toHaveTextContent('3 beats of interest')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('3 flagged beats')
   })
 
   async function focusSpanFor(typicalRr: number | null) {
@@ -1199,7 +1229,7 @@ describe('EcgGraph beat-of-interest navigation', () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
 
     expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(screen.getByTestId('beat-of-interest-counter')).not.toHaveTextContent('Beat of interest 1 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).not.toHaveTextContent('Beat 1 of 3 flagged')
   })
 
   it('opens on the configured window from the start of the recording', async () => {
@@ -1223,7 +1253,7 @@ describe('EcgGraph beat-of-interest navigation', () => {
     const width = (fetchEnd - fetchStart) / 3
     expect(width).toBeCloseTo(DEFAULT_INITIAL_WINDOW_SECONDS, 5)
     expect(fetchStart + width).toBeCloseTo(0, 5)
-    expect(screen.getByTestId('beat-of-interest-counter')).not.toHaveTextContent('Beat of interest 1 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).not.toHaveTextContent('Beat 1 of 3 flagged')
   })
 
   it('shows the beats before a beat of interest, not the ones after it', async () => {
@@ -1253,7 +1283,7 @@ describe('EcgGraph beat-of-interest navigation', () => {
     expect(width).toBeCloseTo(2.5, 5)
     expect(end).toBeCloseTo(5.25, 5)
     expect(start).toBeCloseTo(2.75, 5)
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 1 of 1')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 1 of 1 flagged')
   })
 
   it('steps forward, backward, and to either end of the list', async () => {
@@ -1263,19 +1293,19 @@ describe('EcgGraph beat-of-interest navigation', () => {
     await renderWithBeatsOfInterest(fetchMock)
 
     await fireEvent.click(screen.getByTestId('next-beat-of-interest-button'))
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 1 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 1 of 3 flagged')
 
     await fireEvent.click(screen.getByTestId('next-beat-of-interest-button'))
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 2 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 2 of 3 flagged')
 
     await fireEvent.click(screen.getByTestId('prev-beat-of-interest-button'))
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 1 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 1 of 3 flagged')
 
     await fireEvent.click(screen.getByTestId('last-beat-of-interest-button'))
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 3 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 3 of 3 flagged')
 
     await fireEvent.click(screen.getByTestId('first-beat-of-interest-button'))
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 1 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 1 of 3 flagged')
   })
 
   it('wraps around at both ends so a review pass never dead-ends', async () => {
@@ -1286,10 +1316,10 @@ describe('EcgGraph beat-of-interest navigation', () => {
 
     await fireEvent.click(screen.getByTestId('last-beat-of-interest-button'))
     await fireEvent.click(screen.getByTestId('next-beat-of-interest-button'))
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 1 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 1 of 3 flagged')
 
     await fireEvent.click(screen.getByTestId('prev-beat-of-interest-button'))
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 3 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 3 of 3 flagged')
   })
 
   it('selects the beat it jumps to, so the review panel acts on it', async () => {
@@ -1325,10 +1355,9 @@ describe('EcgGraph beat-of-interest navigation', () => {
     )
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
 
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('No beats of interest')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('No flagged beats')
     expect(screen.getByTestId('next-beat-of-interest-button')).toBeDisabled()
     expect(screen.getByTestId('first-beat-of-interest-button')).toBeDisabled()
-    expect(screen.getByTestId('legend-beats-of-interest-count')).toHaveTextContent('0 beats of interest')
   })
 
   it('does not yank the view back when the flagged list changes mid-review', async () => {
@@ -1338,7 +1367,7 @@ describe('EcgGraph beat-of-interest navigation', () => {
     const { rerender } = await renderWithBeatsOfInterest(fetchMock)
 
     await fireEvent.click(screen.getByTestId('last-beat-of-interest-button'))
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 3 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 3 of 3 flagged')
 
     // Let that jump's own fetches finish before snapshotting, so the count
     // below measures only what the rerender causes.
@@ -1432,8 +1461,7 @@ describe('EcgGraph raw/filtered trace menu', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
     expect(fetchedUrl(fetchMock, 0).searchParams.get('filtered')).toBe('false')
 
-    await fireEvent.click(screen.getByTestId('toggle-filtered-signal-button'))
-    await fireEvent.click(await screen.findByTestId('trace-option-filtered'))
+    setShowFiltered(true)
 
     await waitFor(() => {
       const channelCalls = fetchMock.mock.calls
@@ -1441,17 +1469,14 @@ describe('EcgGraph raw/filtered trace menu', () => {
         .filter((u) => u.pathname === '/channels/window')
       expect(channelCalls.at(-1)!.searchParams.get('filtered')).toBe('true')
     })
-    expect(screen.getByTestId('toggle-filtered-signal-button')).toHaveTextContent('Filtered')
 
-    await fireEvent.click(screen.getByTestId('toggle-filtered-signal-button'))
-    await fireEvent.click(await screen.findByTestId('trace-option-raw'))
+    setShowFiltered(false)
     await waitFor(() => {
       const channelCalls = fetchMock.mock.calls
         .map((_call, i) => fetchedUrl(fetchMock, i))
         .filter((u) => u.pathname === '/channels/window')
       expect(channelCalls.at(-1)!.searchParams.get('filtered')).toBe('false')
     })
-    expect(screen.getByTestId('toggle-filtered-signal-button')).toHaveTextContent('Raw')
   })
 })
 
@@ -1475,9 +1500,12 @@ describe('EcgGraph hide-rejected filter', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
 
     const callsBefore = fetchMock.mock.calls.length
-    await fireEvent.click(screen.getByTestId('hide-rejected-toggle'))
+    const notArrhythmia = screen.getByTestId('legend-toggle-not-arrhythmia')
+    await fireEvent.click(notArrhythmia)
+    await fireEvent.click(notArrhythmia)
 
-    expect(screen.getByTestId('hide-rejected-toggle')).toHaveTextContent('Not arrhythmia hidden')
+    expect(notArrhythmia).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByTestId('legend-filter-summary')).toHaveTextContent('all but Not arrhythmia')
     // Purely a local re-merge of data already held — no network round trip.
     expect(fetchMock.mock.calls.length).toBe(callsBefore)
   })
@@ -1488,8 +1516,8 @@ describe('EcgGraph hide-rejected filter', () => {
       beat({ ts: 2, r_amplitude: 6, review_state: 'unreviewed' }),
     ]
 
-    const shown = buildBeatAlignedData([0, 1, 2], [0, 51, 52], beats, null, false)
-    const hidden = buildBeatAlignedData([0, 1, 2], [0, 51, 52], beats, null, true)
+    const shown = buildBeatAlignedData([0, 1, 2], [0, 51, 52], beats, null, new Set())
+    const hidden = buildBeatAlignedData([0, 1, 2], [0, 51, 52], beats, null, new Set(['rejected' as const]))
 
     expect(shown.rejectedY).toEqual([null, MARKER_LANE_Y, null])
     expect(hidden.rejectedY).toEqual([null, null, null])
@@ -1652,7 +1680,7 @@ describe('EcgGraph add-beat flow', () => {
 
     clickPlot(0.5)
 
-    await waitFor(() => expect(screen.getByTestId('add-beat-pending')).toHaveTextContent('4.200'))
+    await waitFor(() => expect(screen.getByTestId('add-beat-pending')).toHaveTextContent('4.2 s'))
     expect(screen.getByTestId('add-beat-pending')).toHaveTextContent('snapped to the nearest peak')
     expect(postsTo(fetchMock, '/files/beats/snap')).toHaveLength(1)
     expect(fetchedBody(fetchMock, fetchMock.mock.calls.findIndex(([u]) => String(u).includes('/snap')))).toMatchObject({
@@ -1695,7 +1723,7 @@ describe('EcgGraph add-beat flow', () => {
     )
     expect(fetchedBody(fetchMock, call)).toEqual({ path: '/data/57.txt', channel: 'channel 1', ts: 4.2 })
     await waitFor(() => expect(screen.queryByTestId('add-beat-pending')).not.toBeInTheDocument())
-    expect(screen.getByTestId('bad-data-toast')).toHaveTextContent('Beat added at 4.200s')
+    expect(screen.getByTestId('bad-data-toast')).toHaveTextContent('Beat added at 4.2 s')
   })
 
   it('Escape cancels a pending beat first, then leaves add-beat mode; nothing is added', async () => {
@@ -1773,13 +1801,13 @@ describe('EcgGraph focus mode and shortcuts', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
 
     await fireEvent.keyDown(document, { key: 'n' })
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 1 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 1 of 3 flagged')
 
     await fireEvent.keyDown(document, { key: 'n' })
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 2 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 2 of 3 flagged')
 
     await fireEvent.keyDown(document, { key: 'p' })
-    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat of interest 1 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).toHaveTextContent('Beat 1 of 3 flagged')
   })
 
   it('shows the parent-supplied beat controls beside the selected beat in focus mode only', async () => {
@@ -1820,7 +1848,7 @@ describe('EcgGraph focus mode and shortcuts', () => {
     }
   })
 
-  it('spells out what each review shortcut key does', async () => {
+  it('names the review bar buttons and their keys', async () => {
     const fetchMock = routedFetch()
     vi.stubGlobal('fetch', fetchMock)
     withMockedClientWidth(800, () =>
@@ -1830,27 +1858,10 @@ describe('EcgGraph focus mode and shortcuts', () => {
     )
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
 
-    const hint = screen.getByTestId('beat-nav-hint')
-    expect(hint).toHaveTextContent('N Next')
-    expect(hint).toHaveTextContent('P Previous')
-    expect(hint).toHaveTextContent('C Arrhythmia')
-    expect(hint).toHaveTextContent('R Not arrhythmia')
-  })
-
-  it('labels the trace toggle and the marker filters', async () => {
-    const fetchMock = routedFetch()
-    vi.stubGlobal('fetch', fetchMock)
-    withMockedClientWidth(800, () =>
-      render(EcgGraph, { props: { path: '/data/57.txt', channel: 'channel 1' } }),
-    )
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
-
-    expect(screen.getByTestId('trace-filter-hint')).toHaveTextContent('As recorded')
-    expect(screen.getByTestId('toggle-filtered-signal-button')).toHaveAttribute(
-      'title',
-      expect.stringContaining('only changes the display'),
-    )
-    expect(screen.getByTestId('marker-filter-label')).toHaveTextContent('Show markers')
+    expect(screen.getByTestId('next-beat-of-interest-button')).toHaveTextContent('Next')
+    expect(screen.getByTestId('next-beat-of-interest-button')).toHaveAttribute('title', expect.stringContaining('N'))
+    expect(screen.getByTestId('prev-beat-of-interest-button')).toHaveTextContent('Previous')
+    expect(screen.getByTestId('prev-beat-of-interest-button')).toHaveAttribute('title', expect.stringContaining('P'))
   })
 
   it('ignores shortcuts while the technician is typing', async () => {
@@ -1868,7 +1879,7 @@ describe('EcgGraph focus mode and shortcuts', () => {
     input.focus()
     await fireEvent.keyDown(input, { key: 'n' })
 
-    expect(screen.getByTestId('beat-of-interest-counter')).not.toHaveTextContent('Beat of interest 1 of 3')
+    expect(screen.getByTestId('beat-of-interest-counter')).not.toHaveTextContent('Beat 1 of 3 flagged')
     input.remove()
   })
 })
@@ -1976,7 +1987,8 @@ describe('EcgGraph filter consistency', () => {
     // A rejected beat lives in the 'normal' bucket. Filtering to unreviewed
     // hides that bucket, so the strike drawn on top of it must go too —
     // otherwise it floats with no marker underneath.
-    await fireEvent.click(screen.getByTestId('review-filter-unreviewed'))
+    await fireEvent.click(screen.getByTestId('legend-toggle-unreviewed'))
+    await fireEvent.click(screen.getByTestId('legend-toggle-normal'))
     await fireEvent.click(screen.getByTestId('legend-toggle-normal'))
 
     // No error, and the toggles reflect the filtered state.

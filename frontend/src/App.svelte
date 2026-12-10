@@ -26,6 +26,28 @@
   const MAX_SIDEBAR_WIDTH = 420
   const DEFAULT_SIDEBAR_WIDTH = 240
 
+  // Collapsed or not, remembered for Home and for reviewing apart: reviewing
+  // starts with the sidebar folded to its rail, so the graph gets the room.
+  const SIDEBAR_COLLAPSED_KEY = 'pat.sidebarCollapsed'
+  type View = 'import' | 'review'
+
+  function loadSidebarCollapsed(): Record<View, boolean> {
+    const fallback = { import: false, review: true }
+    try {
+      const raw = localStorage.getItem(SIDEBAR_COLLAPSED_KEY)
+      const parsed = raw ? JSON.parse(raw) : null
+      if (parsed && typeof parsed === 'object') {
+        return {
+          import: typeof parsed.import === 'boolean' ? parsed.import : fallback.import,
+          review: typeof parsed.review === 'boolean' ? parsed.review : fallback.review,
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return fallback
+  }
+
   function loadSidebarWidth(): number {
     try {
       const raw = localStorage.getItem(SIDEBAR_WIDTH_KEY)
@@ -37,7 +59,7 @@
     return DEFAULT_SIDEBAR_WIDTH
   }
 
-  let view: 'import' | 'review' = $state('import')
+  let view: View = $state('import')
   let selectedFile: ReviewSelection | null = $state(null)
   // What ReviewWorkspace is rendered from. Unlike `selectedFile` it is never
   // cleared: a workspace that is unmounting can still have requests in
@@ -46,7 +68,17 @@
   let shownFile: ReviewSelection | null = $state(null)
   let settingsOpen: boolean = $state(false)
   let aboutOpen: boolean = $state(false)
-  let sidebarCollapsed: boolean = $state(false)
+  let sidebarCollapsedIn: Record<View, boolean> = $state(loadSidebarCollapsed())
+  let sidebarCollapsed: boolean = $derived(sidebarCollapsedIn[view])
+
+  function setSidebarCollapsed(collapsed: boolean) {
+    sidebarCollapsedIn[view] = collapsed
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, JSON.stringify(sidebarCollapsedIn))
+    } catch {
+      // ignore
+    }
+  }
   let sidebarWidth: number = $state(loadSidebarWidth())
 
   // Opening a different file leaves the open beat, so a beat marked "uncertain"
@@ -116,7 +148,7 @@
   })
 
   function toggleSidebar() {
-    sidebarCollapsed = !sidebarCollapsed
+    setSidebarCollapsed(!sidebarCollapsed)
   }
 
   function handleSidebarResize(width: number) {
@@ -207,7 +239,7 @@
     onFileRemoved={handleFileRemoved}
     onSettingsOpen={() => (settingsOpen = true)}
     onAboutOpen={() => (aboutOpen = true)}
-    onRequestExpand={() => (sidebarCollapsed = false)}
+    onRequestExpand={() => setSidebarCollapsed(false)}
     showImportProgress={view !== 'import'}
   />
 

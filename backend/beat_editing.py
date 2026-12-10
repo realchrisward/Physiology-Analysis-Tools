@@ -11,6 +11,7 @@ import pandas as pd
 import scipy.signal
 from fastapi import APIRouter, Request
 
+from backend import recording_settings
 from backend import db
 from backend.locks import path_lock
 from backend.models import (
@@ -123,7 +124,7 @@ def rr_hr_for_successor(
 def _detection_signal(request: Request, path: str, channel: str, cache_entry: dict):
     """(time, values) of the trace beat detection looked at: highpass
     filtered when the beat settings filter, raw otherwise."""
-    settings = request.app.state.beat_settings
+    settings = recording_settings.beat_settings_for(request.app.state, path)
     df = cache_entry["df"]
     time = df[cache_entry["time_column"]].to_numpy(dtype=float)
     if settings.ecg_filter:
@@ -208,7 +209,7 @@ def _prepare(request: Request, payload):
     if beat_df is None or len(beat_df) < 2:
         return None, "Run beat detection on this file first"
 
-    settings = request.app.state.beat_settings
+    settings = recording_settings.beat_settings_for(request.app.state, payload.path)
     time, values = _detection_signal(request, payload.path, payload.channel, cache_entry)
     beat_ts = beat_df["ts"].to_numpy(dtype=float)
     sign = _polarity(time, values, beat_ts, settings)

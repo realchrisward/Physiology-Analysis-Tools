@@ -92,6 +92,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
     app.state.fresh_beats: set[str] = set()
     # See locks.beat_epoch.
     app.state.beat_epochs: dict[str, int] = {}
+    # path -> a recording's own detection settings and those its runs used
+    # (see backend/recording_settings.py).
+    app.state.recording_settings: dict[str, dict] = {}
     app.state.db_path = db_path if db_path is not None else db.default_db_path()
 
     # Starlette puts the most recently added middleware outermost. The token

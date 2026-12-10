@@ -114,6 +114,7 @@ def reset_database(request: Request) -> DatabaseResetResult:
         db.connect(db_path).close()
         request.app.state.beat_cache.clear()
         request.app.state.typical_rr_cache.clear()
+        getattr(request.app.state, "recording_settings", {}).clear()
         return DatabaseResetResult(status="ok")
     except OSError as e:
         return DatabaseResetResult(status="error", error=str(e))

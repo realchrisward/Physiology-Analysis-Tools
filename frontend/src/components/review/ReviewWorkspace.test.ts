@@ -535,7 +535,8 @@ describe('ReviewWorkspace', () => {
       document.dispatchEvent(new MouseEvent('mouseup', { clientX: clickX, clientY: 100, bubbles: true }))
 
       await waitFor(() => {
-        expect(screen.getByTestId('selected-beat-summary')).toHaveTextContent('t=1s, HR 75')
+        expect(screen.getByTestId('selected-beat-summary')).toHaveTextContent('Beat at 1 s')
+        expect(screen.getByTestId('selected-beat-summary')).toHaveTextContent('HR 75')
       })
     } finally {
       if (originalClientWidth) {

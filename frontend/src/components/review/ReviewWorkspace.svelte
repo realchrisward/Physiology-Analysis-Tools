@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import { detectBeats } from '../../lib/api/beats'
   import { detectArrhythmias, type ArrhythmiaMethod } from '../../lib/api/arrhythmia'
-  import { formatDate, formatDuration, formatEditTime, formatHeartRate, formatTimeLeft } from '../../lib/format'
-  import { REASSIGNABLE_CATEGORIES } from '../../lib/categories'
+  import { formatDate, formatDuration, formatEditTime, formatHeartRate } from '../../lib/format'
+  import { REASSIGNABLE_CATEGORIES, type DisplayCategory, type ReviewStatus } from '../../lib/categories'
+  import { shouldIgnoreShortcut } from '../../lib/shortcuts'
+  import { putSettings } from '../../lib/api/settings'
   import { getBeatsOfInterest } from '../../lib/api/windowing'
   import {
     adoptPreviousReview,
@@ -16,7 +18,10 @@
     restoreReviewBackup,
     updateBeatCategory,
   } from '../../lib/api/persistence'
-  import EcgGraph from '../graph/EcgGraph.svelte'
+  import EcgGraph, { type BeatCounts, type FlaggedBeat } from '../graph/EcgGraph.svelte'
+  import DetectionSettingsFields from '../settings/DetectionSettingsFields.svelte'
+  import TimeFormatChoice from '../settings/TimeFormatChoice.svelte'
+  import ShortcutsSheet from './ShortcutsSheet.svelte'
   import ArrhythmiaControls from './ArrhythmiaControls.svelte'
   import BeatCategoryPanel from './BeatCategoryPanel.svelte'
   import ReportBeatInfo from './ReportBeatInfo.svelte'
@@ -26,6 +31,26 @@
   import ReportUseDialog, { type BackupMode } from './ReportUseDialog.svelte'
   import { reloadReview } from '../../lib/stores/reviewReload.svelte'
   import { reviewPrefs } from '../../lib/stores/reviewPrefs.svelte'
+  import { graphView, setShowFiltered } from '../../lib/stores/graphView.svelte'
+  import {
+    MAX_INITIAL_WINDOW_SECONDS,
+    MIN_INITIAL_WINDOW_SECONDS,
+    graphPrefs,
+    setInitialWindowSeconds,
+  } from '../../lib/stores/graphPrefs.svelte'
+  import {
+    arrhythmiaOverride,
+    beatOverride,
+    detectionDefaults,
+    differCount,
+    ensureRecordingSettings,
+    loadDetectionDefaults,
+    markCustom,
+    recordingSettings,
+    resetToDefaults,
+    setDetectionDefaults,
+    type SettingsKind,
+  } from '../../lib/stores/recordingSettings.svelte'
   import Icon from '../shared/Icon.svelte'
   import { clearArrhythmiaRuns, getArrhythmiaRuns, markArrhythmiaRan } from '../../lib/stores/arrhythmiaRuns.svelte'
   import { channelLabel, fileRegistry } from '../../lib/stores/fileRegistry.svelte'
@@ -58,7 +83,10 @@
     suggestReport,
   } from '../../lib/stores/reports.svelte'
   import type {
+    ArrhythmiaSettingsModel,
     BadDataMark,
+    BeatSettingsModel,
+    BeatsOfInterestResult,
     CategoryUpdateResult,
     FileStateSummaryResult,
     PreviousVersionInfo,
@@ -157,14 +185,26 @@
   let beatPanelCollapsed: boolean = $state(false)
   let previousSelectedBeatTs: number | null = null
 
+  // The side panel's two tabs: the selected beat, and the recording's data and
+  // graph settings (channel, trace, saved review, detection, report, display).
+  type PanelTab = 'beat' | 'data'
+  let panelTab: PanelTab = $state('beat')
+
   function toggleBeatPanel(): void {
     beatPanelCollapsed = !beatPanelCollapsed
   }
 
+  function openPanel(tab: PanelTab): void {
+    panelTab = tab
+    beatPanelCollapsed = false
+  }
+
+  // A newly selected beat brings its tab forward.
   $effect(() => {
     const ts = selectedBeat?.ts ?? null
     if (ts !== null && ts !== previousSelectedBeatTs) {
       beatPanelCollapsed = false
+      panelTab = 'beat'
     }
     previousSelectedBeatTs = ts
   })
@@ -178,7 +218,7 @@
     return confirmLeave().then((leave) => {
       // Going back means going back to the beat's controls: bring the panel
       // back if it was collapsed, since C / R only work while it is mounted.
-      if (!leave) beatPanelCollapsed = false
+      if (!leave) openPanel('beat')
       return leave
     })
   }
@@ -738,6 +778,15 @@
   // Typical RR interval (seconds) from the same response; sizes the graph's
   // focus view around a beat of interest.
   let typicalRr: number | null = $state(null)
+  // Every flagged beat (decided Not arrhythmia included) with its marker
+  // category and review status, and the whole recording's beats counted by
+  // both: the legend filters and counts, the review bar and the Beat tab's
+  // progress go by these. Undefined until read (or from an older backend).
+  let flaggedBeats: FlaggedBeat[] | undefined = $state.raw(undefined)
+  let beatCounts: BeatCounts | undefined = $state.raw(undefined)
+  // Reads overlap (a decision, then a "looked at" mark a moment later): only
+  // the newest one's answer is shown.
+  let beatsOfInterestSeq = 0
   // Guards the automatic on-load arrhythmia run so it happens once per
   // channel, not on every reactive re-run.
   let autoArrhythmiaChannel: string | null = null
@@ -776,17 +825,47 @@
   // error means beat detection hasn't run yet, which is NOT the same as
   // "has beats, none flagged" — only the latter is worth auto-running
   // arrhythmia detection for.
-  async function refreshBeatsOfInterest(): Promise<'has-beats' | 'no-beats'> {
+  // `flagged` counts every flagged beat, those decided Not arrhythmia too: a
+  // recording whose flags were all decided away has still been through a run.
+  interface BeatsOfInterestRead {
+    state: 'has-beats' | 'no-beats'
+    flagged: number
+  }
+
+  function flaggedBeatsFrom(result: BeatsOfInterestResult): FlaggedBeat[] | undefined {
+    const ts = result.flagged_ts
+    if (!ts) return undefined
+    const categories = result.flagged_categories ?? []
+    const review = result.flagged_review ?? []
+    return ts.map((value, i) => ({
+      ts: value,
+      category: (categories[i] ?? 'other_arrhythmia') as DisplayCategory,
+      status: (review[i] ?? 'unreviewed') as ReviewStatus,
+    }))
+  }
+
+  async function refreshBeatsOfInterest(): Promise<BeatsOfInterestRead> {
+    const seq = ++beatsOfInterestSeq
     const result = await getBeatsOfInterest(path)
-    if (destroyed) return 'no-beats'
-    if (result.status !== 'ok' || result.error) {
+    if (destroyed) return { state: 'no-beats', flagged: 0 }
+    const ok = result.status === 'ok' && !result.error
+    const read: BeatsOfInterestRead = ok
+      ? { state: 'has-beats', flagged: result.flagged_ts?.length ?? result.ts?.length ?? 0 }
+      : { state: 'no-beats', flagged: 0 }
+    // A newer read is on its way and will show its own answer.
+    if (seq !== beatsOfInterestSeq) return read
+    if (!ok) {
       beatsOfInterest = []
       typicalRr = null
-      return 'no-beats'
+      flaggedBeats = undefined
+      beatCounts = undefined
+      return read
     }
     beatsOfInterest = result.ts ?? []
     typicalRr = result.typical_rr ?? null
-    return 'has-beats'
+    flaggedBeats = flaggedBeatsFrom(result)
+    beatCounts = (result.counts as BeatCounts | undefined) ?? undefined
+    return read
   }
 
   // Runs arrhythmia detection automatically once a channel's beats are
@@ -798,7 +877,8 @@
   async function autoRunArrhythmiaDetection(channel: string) {
     autoArrhythmiaRunning = true
     try {
-      const result = await detectArrhythmias(path, channel, 'heuristic')
+      // The recording's own settings, when it has any (Graph & data panel).
+      const result = await detectArrhythmias(path, channel, 'heuristic', arrhythmiaOverride(path))
       // A channel switch while this was in flight makes the result stale —
       // same channel-identity guard every other async operation here uses.
       // Checked before `destroyed` on purpose: this also holds for a
@@ -832,14 +912,14 @@
     autoArrhythmiaChannel = channel
 
     void (async () => {
-      const state = await refreshBeatsOfInterest()
+      const read = await refreshBeatsOfInterest()
       if (destroyed || channel !== activeChannel) return
       // Also skipped when this session already ran it for this file (a
       // clean recording legitimately has nothing flagged afterwards, and
       // coming back to it shouldn't repeat the run).
       if (
-        state === 'has-beats' &&
-        beatsOfInterest.length === 0 &&
+        read.state === 'has-beats' &&
+        read.flagged === 0 &&
         channel !== reportReviewChannel &&
         !getArrhythmiaRuns(path, channel).includes('heuristic')
       ) {
@@ -922,14 +1002,6 @@
   // see handleStartFresh.
   let graphEpoch: number = $state(0)
 
-  let restored: {
-    reviewedBeats: number
-    totalBeats: number
-    marks: number
-    // The report the saved review was taken from, and when (ISO).
-    sourceReport: string | null
-    sourceReportAt: string | null
-  } | null = $state(null)
   let discarding: boolean = $state(false)
 
   // Replacing while beats are being detected would race the detection
@@ -960,7 +1032,6 @@
         persistError = result.error ?? 'Could not discard the saved review'
         return
       }
-      restored = null
       rememberBackup(result.backup)
       saveNotice = result.backup
         ? { kind: 'fresh', previousChannel: null, carried: 0, dropped: 0, backup: result.backup, earlier: null }
@@ -969,6 +1040,8 @@
       selectedBeat = null
       beatsOfInterest = []
       typicalRr = null
+      flaggedBeats = undefined
+      beatCounts = undefined
       lastPersistedChannel = null
       // The saved bad-data marks are gone with the rest (including any a
       // report brought in when it replaced the review).
@@ -1056,16 +1129,13 @@
         activeChannel = result.channel
         initialBadDataMarks = result.bad_data_marks ?? []
         lastPersistedChannel = result.channel
-        // Restoring silently means a technician can't tell whether they're
-        // continuing prior work or starting over — and can't choose. Both
-        // are shown, and can be acted on, via the banner below.
         const beats = result.beats ?? []
-        restored = {
-          reviewedBeats: beats.filter((b) => b.review_state !== 'unreviewed').length,
-          totalBeats: beats.length,
-          marks: (result.bad_data_marks ?? []).length,
-          sourceReport: result.source_report ?? null,
-          sourceReportAt: result.source_report_at ?? null,
+        // The saved review was detected with these: when they differ from the
+        // defaults they become the recording's own, so running detection again
+        // repeats them (Graph & data shows and resets them).
+        if (result.beat_settings || result.arrhythmia_settings) {
+          savedSettings = { beat: result.beat_settings, arrhythmia: result.arrhythmia_settings }
+          settingsSeed = seedRecordingSettings()
         }
         reviewSource = {
           sourceReport: result.source_report ?? null,
@@ -1250,7 +1320,11 @@
     }
     // Only the marker fills in: the comparison with a loaded report is about
     // decisions, which did not change.
-    if (channel === activeChannel) refreshGraphBeats(false)
+    if (channel === activeChannel) {
+      refreshGraphBeats(false)
+      // The legend's counts and the review bar's statuses did change.
+      void refreshBeatsOfInterest()
+    }
   }
 
   // A deleted beat is gone from beat_cache and SQLite alike, so the
@@ -1381,7 +1455,9 @@
 
     detection = { status: 'pending', count: null, meanHr: null, duration: null, error: null }
 
-    const result = await detectBeats(path, channel)
+    // The settings the saved review was detected with may still be on their way.
+    if (settingsSeed) await settingsSeed
+    const result = await detectBeats(path, channel, beatOverride(path))
     if (requestId !== detectionRequestId) return // superseded by a newer channel switch
 
     if (result.status === 'ok' && !result.error) {
@@ -1445,7 +1521,8 @@
 
     detection = { status: 'pending', count: null, meanHr: null, duration: null, error: null }
 
-    const result = await detectBeats(path, channel)
+    if (settingsSeed) await settingsSeed
+    const result = await detectBeats(path, channel, beatOverride(path))
     if (requestId !== detectionRequestId) return // superseded by a channel switch started meanwhile
 
     if (result.status === 'ok' && !result.error) {
@@ -1468,9 +1545,9 @@
       // still pointed at the old ones: find them again, as when the file
       // opened (the heuristic run, if nothing is flagged). Decisions and the
       // categories of Arrhythmia beats were carried over by the save.
-      const state = await refreshBeatsOfInterest()
+      const read = await refreshBeatsOfInterest()
       if (destroyed || channel !== activeChannel) return
-      if (state === 'has-beats' && beatsOfInterest.length === 0) await autoRunArrhythmiaDetection(channel)
+      if (read.state === 'has-beats' && read.flagged === 0) await autoRunArrhythmiaDetection(channel)
     } else {
       detection = {
         status: 'error',
@@ -1482,86 +1559,170 @@
     }
   }
 
-  // ---- Folding toolbar ----------------------------------------------------
-  // The top bar (channel, beat detection, arrhythmia, report) can fold into
-  // one line of its current values, leaving the room to the graph and its
-  // legend. Folded, it opens over the graph while the pointer rests on it, or
-  // while the keyboard is in it, and folds back after. Remembered.
-  const TOOLBAR_FOLDED_KEY = 'pat.review.toolbarFolded'
+  // ---- Status line --------------------------------------------------------
+  // The recording at a glance (channel, beats, heart rate, flagged beats,
+  // report, saved review) on one line above the graph. Each part opens the
+  // Graph & data tab at the section that changes it.
+  type DataSection = 'recording' | 'saved' | 'detection' | 'arrhythmia' | 'report' | 'display'
+  let dataPanelEl: HTMLDivElement | undefined = $state()
+  // The section just opened from the status line, briefly highlighted.
+  let flashSection: DataSection | null = $state(null)
+  let flashTimer: ReturnType<typeof setTimeout> | null = null
 
-  function loadToolbarFolded(): boolean {
-    try {
-      return localStorage.getItem(TOOLBAR_FOLDED_KEY) !== 'false'
-    } catch {
-      return true
-    }
+  function openDataSection(section: DataSection) {
+    openPanel('data')
+    void tick().then(() => {
+      if (destroyed) return
+      const el = dataPanelEl?.querySelector<HTMLElement>(`[data-section="${section}"]`)
+      el?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+      flashSection = section
+      if (flashTimer !== null) clearTimeout(flashTimer)
+      flashTimer = setTimeout(() => {
+        flashTimer = null
+        if (!destroyed) flashSection = null
+      }, 1200)
+    })
   }
 
-  let toolbarFolded: boolean = $state(loadToolbarFolded())
-  let toolbarHover: boolean = $state(false)
-  let toolbarKeyboard: boolean = $state(false)
-  let toolbarWrapEl: HTMLDivElement | undefined = $state()
-  let toolbarHoverTimer: ReturnType<typeof setTimeout> | null = null
-  // Renaming a channel opens a dialog from inside the bar: it stays open for it.
-  let toolbarOpen = $derived(toolbarFolded && (toolbarHover || toolbarKeyboard || renamingChannel !== null))
-
-  function setToolbarFolded(folded: boolean) {
-    toolbarFolded = folded
-    toolbarHover = false
-    try {
-      localStorage.setItem(TOOLBAR_FOLDED_KEY, String(folded))
-    } catch {
-      // Not remembered; nothing else depends on it.
-    }
-  }
-
-  // A short pause before opening and before folding, so a pointer passing
-  // over the bar on its way to the graph doesn't flash it open.
-  function setToolbarHover(value: boolean, delayMs: number) {
-    if (toolbarHoverTimer !== null) clearTimeout(toolbarHoverTimer)
-    toolbarHoverTimer = setTimeout(() => {
-      toolbarHoverTimer = null
-      toolbarHover = value
-    }, delayMs)
-  }
-
-  // Keyboard focus (and an open list: a channel <select>) keeps it open; a
-  // button clicked with the mouse doesn't, so the bar folds once the pointer
-  // leaves it.
-  function onToolbarFocusIn(event: FocusEvent) {
-    const target = event.target as HTMLElement | null
-    if (!target) return
-    let keyboard = ['SELECT', 'INPUT', 'TEXTAREA'].includes(target.tagName)
-    try {
-      keyboard ||= target.matches(':focus-visible')
-    } catch {
-      // A browser without :focus-visible: treat focus as the keyboard's.
-      keyboard = true
-    }
-    toolbarKeyboard = keyboard
-  }
-
-  function onToolbarFocusOut(event: FocusEvent) {
-    const next = event.relatedTarget as Node | null
-    if (next && toolbarWrapEl?.contains(next)) return
-    toolbarKeyboard = false
-  }
-
-  onMount(() => () => {
-    if (toolbarHoverTimer !== null) clearTimeout(toolbarHoverTimer)
-  })
-
-  let beatsSummary = $derived(
+  let beatsStatus = $derived(
     detection.status === 'pending'
       ? fileRow?.status === 'queued'
-        ? 'queued…'
-        : 'detecting…'
+        ? 'Detection queued…'
+        : 'Detecting beats…'
       : detection.status === 'ok'
-        ? `${(detection.count ?? 0).toLocaleString()} beats${detection.meanHr !== null ? ` · ${formatHeartRate(detection.meanHr)} bpm` : ''}`
+        ? plural(detection.count ?? 0, 'beat')
         : detection.status === 'error'
-          ? 'detection failed'
-          : '—',
+          ? 'Detection failed'
+          : 'No beats yet',
   )
+
+  let flaggedStatus = $derived(
+    autoArrhythmiaRunning ? 'Finding flagged beats…' : `${beatsOfInterest.length.toLocaleString()} flagged`,
+  )
+
+  // The recording's beats, and those looked at or decided, from the counts.
+  let beatTotals: { total: number; reviewed: number } | null = $derived.by(() => {
+    if (!beatCounts) return null
+    let total = 0
+    let reviewed = 0
+    for (const row of Object.values(beatCounts)) {
+      for (const [status, count] of Object.entries(row ?? {})) {
+        total += count ?? 0
+        if (status !== 'unreviewed') reviewed += count ?? 0
+      }
+    }
+    return { total, reviewed }
+  })
+
+  let savedOnScreen = $derived(lastPersistedChannel !== null && lastPersistedChannel === activeChannel)
+
+  let savedStatus: { text: string; tone: 'ok' | 'muted' | 'warn' } = $derived(
+    persistPending
+      ? { text: 'Saving…', tone: 'muted' }
+      : persistError
+        ? { text: 'Not saved', tone: 'warn' }
+        : savedOnScreen
+          ? { text: beatTotals ? `Saved · ${beatTotals.reviewed.toLocaleString()} reviewed` : 'Saved', tone: 'ok' }
+          : { text: 'Nothing saved yet', tone: 'muted' },
+  )
+
+  // The Beat tab's progress through the flagged beats.
+  let reviewProgress: { total: number; decided: number; looked: number } | null = $derived.by(() => {
+    if (!flaggedBeats || flaggedBeats.length === 0) return null
+    let decided = 0
+    let looked = 0
+    for (const beat of flaggedBeats) {
+      if (beat.status === 'confirmed' || beat.status === 'rejected') decided += 1
+      else if (beat.status === 'reviewed') looked += 1
+    }
+    return { total: flaggedBeats.length, decided, looked }
+  })
+
+  function percent(part: number, whole: number): string {
+    return `${whole > 0 ? (100 * part) / whole : 0}%`
+  }
+
+  // The graph, for the Beat tab's "Start reviewing" (its Next).
+  let graph: ReturnType<typeof EcgGraph> | undefined = $state()
+
+  function startReviewing() {
+    graph?.goToNextBeatOfInterest()
+  }
+
+  // ---- Keyboard shortcuts sheet ---------------------------------------------
+  let shortcutsOpen: boolean = $state(false)
+
+  onMount(() => {
+    function handleKeydown(event: KeyboardEvent) {
+      if (event.key !== '?' || shouldIgnoreShortcut(event)) return
+      event.preventDefault()
+      shortcutsOpen = true
+    }
+    document.addEventListener('keydown', handleKeydown)
+    return () => {
+      document.removeEventListener('keydown', handleKeydown)
+      if (flashTimer !== null) clearTimeout(flashTimer)
+      flashTimer = null
+    }
+  })
+
+  // ---- Detection settings for this recording --------------------------------
+  // Seeded from the settings its saved review was detected with (hydration
+  // above), else from the defaults, the first time they are needed.
+  let savedSettings: { beat?: BeatSettingsModel | null; arrhythmia?: ArrhythmiaSettingsModel | null } | undefined
+  // In flight from hydration: detection waits for it, so a quick re-run still
+  // uses the recording's own settings.
+  let settingsSeed: Promise<void> | null = null
+
+  async function seedRecordingSettings(): Promise<void> {
+    if (recordingSettings[path]) return
+    const defaults = await loadDetectionDefaults()
+    if (destroyed || !defaults || recordingSettings[path]) return
+    ensureRecordingSettings(path, defaults, savedSettings)
+  }
+
+  function onSettingsToggle(event: Event) {
+    if ((event.currentTarget as HTMLDetailsElement).open) void seedRecordingSettings()
+  }
+
+  // "Use as default": the recording's settings of one kind become the
+  // defaults (the other kind's defaults stay), and the recording follows the
+  // defaults again.
+  let savingDefaults: SettingsKind | null = $state(null)
+  let defaultsError: { kind: SettingsKind; message: string } | null = $state(null)
+
+  async function useAsDefault(kind: SettingsKind) {
+    const entry = recordingSettings[path]
+    const defaults = detectionDefaults.value
+    if (!entry || !defaults || savingDefaults !== null) return
+    const payload =
+      kind === 'beat'
+        ? { beat: { ...entry.beat }, arrhythmia: { ...defaults.arrhythmia } }
+        : { beat: { ...defaults.beat }, arrhythmia: { ...entry.arrhythmia } }
+    savingDefaults = kind
+    defaultsError = null
+    try {
+      const result = await putSettings(payload)
+      if (result.status === 'error') {
+        if (!destroyed) defaultsError = { kind, message: result.error ?? 'Could not save the defaults' }
+        return
+      }
+      // The defaults changed whether or not this screen is still open.
+      setDetectionDefaults(result.settings ?? payload)
+      resetToDefaults(path, kind)
+    } finally {
+      if (!destroyed) savingDefaults = null
+    }
+  }
+
+  // ---- Display --------------------------------------------------------------
+  let initialWindowError: string | null = $state(null)
+
+  function applyInitialWindow(input: HTMLInputElement) {
+    initialWindowError = setInitialWindowSeconds(Number(input.value))
+      ? null
+      : `Enter a value between ${MIN_INITIAL_WINDOW_SECONDS} and ${MAX_INITIAL_WINDOW_SECONDS} seconds.`
+  }
 
   const METHOD_NAMES: Record<string, string> = { heuristic: 'Heuristic', unsupervised: 'Unsupervised' }
 
@@ -1603,223 +1764,111 @@
   ondragleave={handleDragLeave}
   ondrop={handleDrop}
 >
-  <!-- One merged bar: channel choice, beat detection, arrhythmia detection
-       and report labels as four labeled groups (divided by a thin rule) in a
-       single row. The wrapper is a size container: as the bar narrows it
-       compacts in steps (see the @container rules) instead of wrapping. -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="review-toolbar-wrap"
-    class:toolbar-folded={toolbarFolded}
-    class:toolbar-open={toolbarOpen}
-    data-testid="review-toolbar-wrap"
-    bind:this={toolbarWrapEl}
-    onmouseenter={() => setToolbarHover(true, 120)}
-    onmouseleave={() => setToolbarHover(false, 300)}
-    onfocusin={onToolbarFocusIn}
-    onfocusout={onToolbarFocusOut}
-  >
-  {#if toolbarFolded}
-    <!-- Folded: the current values on one line. Pointing at it opens the
-         controls over the graph. -->
-    <div class="toolbar-summary" data-testid="toolbar-summary">
-      <span class="summary-item" title={renamed ? `${selectedLabel} (${selectedChannel})` : selectedLabel}>
-        <span class="summary-label">Channel</span>
-        <span class="summary-value" data-testid="toolbar-summary-channel"
-          >{selectedLabel}{#if renamed}<span class="text-muted"> ({selectedChannel})</span>{/if}</span
+  <!-- The recording at a glance, on one line. Each part opens the Graph &
+       data tab at the section that changes it; the report export sits at
+       the end. -->
+  <div class="status-line" data-testid="review-status-line">
+    <div class="status-segments">
+      <button
+        type="button"
+        class="status-seg"
+        data-testid="status-channel"
+        title={`Channel ${renamed ? `${selectedLabel} (${selectedChannel})` : selectedLabel}: change it in Graph & data`}
+        onclick={() => openDataSection('recording')}
+      >
+        <Icon name="activity" size={14} />
+        <span class="status-seg-text">{selectedLabel}</span>
+      </button>
+      <button
+        type="button"
+        class="status-seg"
+        class:status-seg-warn={detection.status === 'error'}
+        data-testid="status-beats"
+        title="Beat detection: run it again or change its settings in Graph & data"
+        onclick={() => openDataSection('detection')}
+      >
+        {#if detection.status === 'pending'}<span class="spinner spinner-sm" aria-hidden="true"></span>{/if}
+        <span class="status-seg-text">{beatsStatus}</span>
+      </button>
+      {#if detection.status === 'ok' && detection.meanHr !== null}
+        <button
+          type="button"
+          class="status-seg"
+          data-testid="status-hr"
+          title="Mean heart rate (the average of each beat's rate)"
+          onclick={() => openDataSection('detection')}
         >
-      </span>
-      <span class="summary-item" title={beatsSummary}>
-        <span class="summary-label">Beats</span>
-        <span class="summary-value" data-testid="toolbar-summary-beats">{beatsSummary}</span>
-      </span>
-      <span class="summary-item" title={arrhythmiaSummary}>
-        <span class="summary-label">Arrhythmia</span>
-        <span class="summary-value" data-testid="toolbar-summary-arrhythmia">{arrhythmiaSummary}</span>
-      </span>
-      <span class="summary-item" title={reportSummary}>
-        <span class="summary-label">Report</span>
-        <span class="summary-value" data-testid="toolbar-summary-report">{reportSummary}</span>
-      </span>
-      {#if reviewSource.backup}
-        <span
-          class="summary-item"
-          title={`Backup of your earlier review, made ${formatEditTime(reviewSource.backup.created_at)}, kept until ${formatDate(reviewSource.backup.expires_at)}`}
-        >
-          <span class="summary-label">Backup</span>
-          <span class="summary-value" data-testid="toolbar-summary-backup">{formatTimeLeft(reviewSource.backup.expires_at)}</span>
-        </span>
+          <span class="status-seg-text">{formatHeartRate(detection.meanHr)} bpm</span>
+        </button>
       {/if}
       <button
         type="button"
-        class="icon-btn toolbar-fold-btn"
-        data-testid="toolbar-unfold-button"
-        title="Keep the controls open"
-        aria-label="Keep the controls open"
-        onclick={() => setToolbarFolded(false)}
+        class="status-seg"
+        data-testid="status-flagged"
+        title="Flagged beats (Not arrhythmia decisions left out): run arrhythmia detection in Graph & data"
+        onclick={() => openDataSection('arrhythmia')}
       >
-        <Icon name="chevron-down" size={16} />
+        {#if autoArrhythmiaRunning}<span class="spinner spinner-sm" aria-hidden="true"></span>{/if}
+        <span class="status-seg-text">{flaggedStatus}</span>
+      </button>
+      <button
+        type="button"
+        class="status-seg"
+        data-testid="status-report"
+        title="A report to compare with your review"
+        onclick={() => openDataSection('report')}
+      >
+        <span class="status-seg-label">Report</span>
+        <span class="status-seg-text">{reportSummary}</span>
+      </button>
+      <button
+        type="button"
+        class="status-seg"
+        class:status-seg-ok={savedStatus.tone === 'ok'}
+        class:status-seg-warn={savedStatus.tone === 'warn'}
+        data-testid="status-saved"
+        title="The review saved for this recording, its backups and Start fresh"
+        onclick={() => openDataSection('saved')}
+      >
+        {#if savedStatus.tone === 'ok'}<Icon name="check-circle" size={13} />{/if}
+        <span class="status-seg-text">{savedStatus.text}</span>
       </button>
     </div>
-  {/if}
-  <div class="review-toolbar" data-testid="review-toolbar">
-    <button
-      type="button"
-      class="icon-btn toolbar-fold-btn toolbar-fold-btn--corner"
-      data-testid="toolbar-fold-button"
-      title={toolbarFolded
-        ? 'Keep the controls open'
-        : 'Fold the controls into one line (they open again when you point at them)'}
-      aria-label={toolbarFolded ? 'Keep the controls open' : 'Fold the controls into one line'}
-      onclick={() => setToolbarFolded(!toolbarFolded)}
-    >
-      <Icon name={toolbarFolded ? 'chevron-down' : 'chevron-up'} size={14} />
-    </button>
-    <div class="toolbar-group">
-      <span class="toolbar-group-label">Channel</span>
-      <!-- The select and its rename button are one joined control. A native
-           <select> shows one plain line, so for a renamed channel its own text
-           is hidden and a two-line face (name over the grey original) is laid
-           over it; the real select underneath still takes every click and key. -->
-      <div class="channel-control">
-        <div class="channel-select-wrap">
-          <select
-            class="channel-select"
-            class:has-face={renamed}
-            data-testid="channel-select"
-            bind:value={selectedChannel}
-            onchange={handleChannelSelectChange}
-            disabled={!hydrationChecked}
-          >
-            {#each channels as channel}
-              {@const label = channelLabel(fileRow, channel)}
-              <option value={channel}>{label === channel ? channel : `${label} (${channel})`}</option>
-            {/each}
-          </select>
-          {#if renamed}
-            <span class="channel-select-face" aria-hidden="true" data-testid="channel-select-face">
-              <span class="channel-face-name">{selectedLabel}</span>
-              <span class="channel-face-original">({selectedChannel})</span>
-            </span>
-          {/if}
-        </div>
-        <button
-          type="button"
-          class="channel-rename"
-          data-testid="channel-rename-button"
-          title="Rename channel"
-          aria-label="Rename channel"
-          onclick={() => (renamingChannel = selectedChannel)}
-        >
-          <Icon name="pencil" size={14} />
-        </button>
-      </div>
-    </div>
-    {#if renamingChannel}
-      <ChannelRenameDialog {path} channel={renamingChannel} onClose={() => (renamingChannel = null)} />
-    {/if}
-
-    <span class="toolbar-divider" aria-hidden="true"></span>
-
-    <div class="toolbar-group">
-      <span class="toolbar-group-label">Beat detection</span>
-      <div class="toolbar-group-row">
-        <button
-          type="button"
-          class="btn btn-sm"
-          data-testid="rerun-detection-button"
-          disabled={!hydrationChecked || detection.status === 'pending'}
-          onclick={() => void requestRerunDetection()}
-        >
-          Re-run detection
-        </button>
-
-        {#if detection.status === 'pending'}
-          <div class="detection-summary text-muted" data-testid="detection-summary">
-            <span class="spinner" aria-hidden="true"></span>
-            {#if fileRow?.status === 'queued'}
-              beat detection is queued…
-            {:else}
-              detecting beats for {channelLabel(fileRow, selectedChannel)}…
-            {/if}
-          </div>
-        {:else if detection.status === 'ok'}
-          <!-- Two stacked rows (count over the details) rather than one long
-               inline sentence; ~33px tall, within the toolbar's own height. -->
-          {@const detail = [
-            detection.meanHr !== null ? `mean HR ${formatHeartRate(detection.meanHr)} bpm` : null,
-            detection.duration !== null ? `duration ${formatDuration(detection.duration)}` : null,
-          ]
-            .filter(Boolean)
-            .join(' · ')}
-          <div
-            class="detection-summary detection-stats"
-            data-testid="detection-summary"
-            title="Mean HR is the average of each beat's rate (60 ÷ its RR interval in seconds). Duration is the time from the first to the last detected beat."
-          >
-            <span class="detection-stat-primary">{detection.count} beats detected</span>
-            {#if detail}<span class="detection-stat-detail text-muted">{detail}</span>{/if}
-          </div>
-        {:else if detection.status === 'error'}
-          <div class="detection-summary text-danger" data-testid="detection-summary">
-            detection failed: {detection.error}
-          </div>
-        {/if}
-      </div>
-    </div>
-
-    <span class="toolbar-divider" aria-hidden="true"></span>
-
-    <!-- `disabled={!hydrationChecked}` — same reasoning as the `<select>`'s
-         own `disabled` above: `activeChannel` still holds `defaultChannel`
-         until the mount-time `getFileState` hydration resolves, so a rerun
-         triggered before that settles would run arrhythmia detection against
-         the wrong (pre-hydration) channel on reopen. Uses a `disabled` prop
-         ANDed with ArrhythmiaControls' own `runState`-based button-disabling
-         (see that component) rather than wrapping this in `{#if
-         hydrationChecked}` — that would work too, but a prop keeps this
-         component mounted (and its `channel` prop live-updating) across the
-         hydration boundary exactly like the `<select>` above, instead of an
-         unmount/remount that briefly hides these controls entirely. No
-         separate group label here — ArrhythmiaControls already renders its
-         own "Arrhythmia detection" label inline with its buttons. -->
-    <div class="toolbar-group">
-      <ArrhythmiaControls
-        path={path}
-        channel={activeChannel}
-        onComplete={handleArrhythmiaComplete}
-        disabled={!hydrationChecked || autoArrhythmiaRunning}
-        done={arrhythmiaDone}
-      />
-      {#if autoArrhythmiaRunning}
-        <span class="text-muted" data-testid="auto-arrhythmia-running">
-          Finding beats of interest…
+    <div class="status-actions">
+      {#if report.status === 'generating'}
+        <span class="report-status text-muted" data-testid="report-generating">
+          <span class="spinner spinner-sm" aria-hidden="true"></span> Generating report…
         </span>
+      {:else if report.status === 'ok'}
+        <span class="report-status text-success" data-testid="report-success" title={report.outputPath ?? ''}
+          >Report saved to {report.outputPath}</span
+        >
+      {:else if report.status === 'error'}
+        <span class="report-status text-danger" data-testid="report-error" title={report.error ?? ''}
+          >Report generation failed: {report.error}</span
+        >
       {/if}
+      <button
+        type="button"
+        class="icon-btn"
+        data-testid="shortcuts-button"
+        title="Keyboard shortcuts (?)"
+        aria-label="Keyboard shortcuts"
+        onclick={() => (shortcutsOpen = true)}
+      >
+        <Icon name="keyboard" size={18} />
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-primary"
+        data-testid="generate-report-button"
+        title="Save your review of this recording as an .xlsx report"
+        disabled={report.status === 'generating'}
+        onclick={handleGenerateReport}
+      >
+        Generate report
+      </button>
     </div>
-
-    <span class="toolbar-divider" aria-hidden="true"></span>
-
-    <!-- Report: an xlsx report with per-beat labels, compared with this
-         recording's review or adopted as it. A per-file action like the two
-         groups above. -->
-    <div class="toolbar-group">
-      <span class="toolbar-group-label">Report</span>
-      <div class="toolbar-group-row">
-        <ReportControl {path} onUseAsReview={() => (useAsReviewRequested = true)} />
-        <ReviewBackupControl
-          {path}
-          sourceReport={reviewSource.sourceReport}
-          sourceReportAt={reviewSource.sourceReportAt}
-          backups={reviewSource.backups}
-          restoring={restoringBackup}
-          error={restoreError}
-          channelName={(channel) => channelLabel(fileRow, channel)}
-          onRestore={handleRestoreBackup}
-        />
-      </div>
-    </div>
-  </div>
   </div>
 
   {#if nameMismatch}
@@ -1939,7 +1988,7 @@
             Your review on <strong>{channelLabel(fileRow, saveNotice.previousChannel ?? '')}</strong>
             ({saveNotice.dropped.toLocaleString()} reviewed {saveNotice.dropped === 1 ? 'beat' : 'beats'}) is kept as a
             backup until <strong>{formatDate(saveNotice.backup.expires_at)}</strong>: switch back and use
-            <em>Restore backup</em> in the top bar to continue it.
+            <em>Restore backup</em> in the Graph &amp; data panel to continue it.
           {/if}
           {#if saveNotice.earlier}
             You have a backup of your earlier review of this channel from
@@ -1951,10 +2000,10 @@
           {saveNotice.carried === 1 ? 'beat kept its' : 'beats kept their'} review, but
           {saveNotice.dropped.toLocaleString()} {saveNotice.dropped === 1 ? 'was' : 'were'} not found among the new
           beats. Your review from before is kept as a backup{#if saveNotice.backup}&nbsp;until
-            <strong>{formatDate(saveNotice.backup.expires_at)}</strong>{/if} (<em>Restore backup</em> in the top bar).
+            <strong>{formatDate(saveNotice.backup.expires_at)}</strong>{/if} (<em>Restore backup</em> in the Graph &amp; data panel).
         {:else}
           Started fresh. Your earlier review is kept as a backup{#if saveNotice.backup}&nbsp;until
-            <strong>{formatDate(saveNotice.backup.expires_at)}</strong>{/if}: <em>Restore backup</em> in the top bar
+            <strong>{formatDate(saveNotice.backup.expires_at)}</strong>{/if}: <em>Restore backup</em> in the Graph &amp; data panel
           brings it back.
         {/if}
       </span>
@@ -2000,7 +2049,7 @@
             kept as a backup for 7 days.
           </p>
           <p>
-            To go on with it later, switch back and use <em>Restore backup</em> in the top bar. Bad-data marks stay with
+            To go on with it later, switch back and use <em>Restore backup</em> in the Graph &amp; data panel. Bad-data marks stay with
             the recording.
           </p>
         {/snippet}
@@ -2015,7 +2064,9 @@
       >
         {#snippet body()}
           <p>
-            Beats are detected again with the current settings. Your review of
+            Beats are detected again with {beatOverride(path)
+              ? `this recording's own settings (${differCount(path, 'beat')} differ from the defaults)`
+              : 'the default settings'}. Your review of
             {saved.reviewed.toLocaleString()} {saved.reviewed === 1 ? 'beat moves' : 'beats moves'} to the same beats in
             the new detection (a beat may move by up to 10 ms); Arrhythmia beats keep their categories.
           </p>
@@ -2046,7 +2097,7 @@
             {saved.reviewed.toLocaleString()} reviewed, {saved.bad_data_marks} bad-data
             {saved.bad_data_marks === 1 ? 'range' : 'ranges'}) and detects beats again from scratch.
           </p>
-          <p>A backup is kept for 7 days: <em>Restore backup</em> in the top bar brings it back.</p>
+          <p>A backup is kept for 7 days: <em>Restore backup</em> in the Graph &amp; data panel brings it back.</p>
         {/snippet}
       </ConfirmDialog>
     {/if}
@@ -2066,7 +2117,7 @@
         {/if}
         {#if replaceNotice.backup}
           Your earlier review is kept as a backup until <strong>{formatDate(replaceNotice.backup.expires_at)}</strong>
-          ({plural(replaceNotice.backup.days, 'day')}); restore it any time with <em>Restore backup</em> in the top bar.
+          ({plural(replaceNotice.backup.days, 'day')}); restore it any time with <em>Restore backup</em> in the Graph &amp; data panel.
         {:else}
           No backup of your earlier review was kept.
         {/if}
@@ -2089,10 +2140,7 @@
         class="btn btn-sm"
         data-testid="dismiss-replaced-banner"
         aria-label="Dismiss"
-        onclick={() => {
-          replaceNotice = null
-          restored = null
-        }}
+        onclick={() => (replaceNotice = null)}
       >
         <Icon name="x" size={12} />
       </button>
@@ -2116,49 +2164,7 @@
         class="btn btn-sm"
         data-testid="dismiss-restored-backup-banner"
         aria-label="Dismiss"
-        onclick={() => {
-          restoreNotice = null
-          restored = null
-        }}
-      >
-        <Icon name="x" size={12} />
-      </button>
-    </div>
-  {:else if restored}
-    <div class="restore-banner" data-testid="restored-session-banner">
-      <Icon name="check-circle" size={14} />
-      <span>
-        Picked up where you left off:
-        <strong>{restored.totalBeats.toLocaleString()}</strong> saved beats,
-        <strong>{restored.reviewedBeats.toLocaleString()}</strong> reviewed and
-        <strong>{restored.marks}</strong> bad-data {restored.marks === 1 ? 'range' : 'ranges'}.
-        {#if restored.sourceReport}
-          This review was taken from report
-          <strong title={restored.sourceReport}>{fileNameOf(restored.sourceReport)}</strong
-          >{#if restored.sourceReportAt}&nbsp;on {formatDate(restored.sourceReportAt)}{/if}.
-        {/if}
-        {#if reviewSource.backup}
-          A backup of your earlier review is kept ({formatTimeLeft(reviewSource.backup.expires_at)}): see
-          <em>Restore backup</em> in the top bar.
-        {/if}
-      </span>
-      {#if restoreError}<span class="text-danger" data-testid="restore-error">{restoreError}</span>{/if}
-      <button
-        type="button"
-        class="btn btn-sm"
-        data-testid="start-fresh-button"
-        title="Discard the saved review for this file and detect again from scratch"
-        disabled={discarding || restoringBackup}
-        onclick={() => void requestStartFresh()}
-      >
-        {discarding ? 'Starting fresh…' : 'Start fresh'}
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        data-testid="dismiss-restore-banner"
-        aria-label="Dismiss"
-        onclick={() => (restored = null)}
+        onclick={() => (restoreNotice = null)}
       >
         <Icon name="x" size={12} />
       </button>
@@ -2190,6 +2196,7 @@
       {#if hydrationChecked}
         {#key `${activeChannel}\n${graphEpoch}`}
           <EcgGraph
+            bind:this={graph}
             {path}
             channel={activeChannel}
             onBeatSelect={handleBeatSelect}
@@ -2198,6 +2205,8 @@
             {initialBadDataMarks}
             selectedBeatTs={selectedBeat?.ts ?? null}
             {beatsOfInterest}
+            {flaggedBeats}
+            {beatCounts}
             {typicalRr}
             {focusOverlay}
             onFocusModeChange={(on) => (focusMode = on)}
@@ -2235,7 +2244,7 @@
       {/if}
     {/snippet}
 
-    <div class="beat-panel" class:collapsed={beatPanelCollapsed} data-testid="selected-beat-panel">
+    <aside class="beat-panel" class:collapsed={beatPanelCollapsed} data-testid="selected-beat-panel">
       <div class="beat-panel-header">
         <button
           type="button"
@@ -2243,89 +2252,465 @@
           data-testid="beat-panel-toggle"
           onclick={toggleBeatPanel}
           aria-pressed={beatPanelCollapsed}
-          aria-label={beatPanelCollapsed ? 'Expand beat details' : 'Collapse beat details'}
-          title={beatPanelCollapsed ? 'Expand beat details' : 'Collapse beat details'}
+          aria-label={beatPanelCollapsed ? 'Expand the side panel' : 'Collapse the side panel'}
+          title={beatPanelCollapsed ? 'Expand the side panel' : 'Collapse the side panel'}
         >
           <Icon name={beatPanelCollapsed ? 'chevron-left' : 'chevron-right'} size={16} />
         </button>
-        {#if !beatPanelCollapsed}<span class="beat-panel-title">Beat details</span>{/if}
+        {#if !beatPanelCollapsed}
+          <div class="panel-tabs" role="tablist" aria-label="Side panel">
+            <button
+              type="button"
+              class="panel-tab"
+              class:active={panelTab === 'beat'}
+              role="tab"
+              id="review-panel-tab-beat"
+              aria-selected={panelTab === 'beat'}
+              aria-controls="review-panel-beat"
+              data-testid="panel-tab-beat"
+              onclick={() => (panelTab = 'beat')}
+            >
+              Beat
+            </button>
+            <button
+              type="button"
+              class="panel-tab"
+              class:active={panelTab === 'data'}
+              role="tab"
+              id="review-panel-tab-data"
+              aria-selected={panelTab === 'data'}
+              aria-controls="review-panel-data"
+              data-testid="panel-tab-data"
+              onclick={() => (panelTab = 'data')}
+            >
+              Graph &amp; data
+            </button>
+          </div>
+        {/if}
       </div>
 
-      {#if !beatPanelCollapsed}
-      <div class="beat-panel-content">
-        {#if selectedBeat === null}
-          <div class="beat-panel-placeholder text-muted" data-testid="selected-beat-summary">
-            <p>No beat selected</p>
-            <p class="placeholder-hint">
-              {#if beatsOfInterest.length > 0}
-                Press <kbd>N</kbd> to step to the next beat of interest, or click any marker on the graph.
-              {:else}
-                Click a marker on the graph to review that beat.
+      {#if beatPanelCollapsed}
+        <!-- The rail: one button per tab, opening the panel at it. -->
+        <div class="panel-rail">
+          <button
+            type="button"
+            class="icon-btn"
+            data-testid="panel-rail-beat"
+            title="Beat"
+            aria-label="Open the side panel at the beat"
+            onclick={() => openPanel('beat')}
+          >
+            <Icon name="activity" size={16} />
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            data-testid="panel-rail-data"
+            title="Graph & data"
+            aria-label="Open the side panel at graph and data"
+            onclick={() => openPanel('data')}
+          >
+            <Icon name="sliders" size={16} />
+          </button>
+        </div>
+      {:else}
+        <div
+          class="beat-panel-content"
+          id="review-panel-beat"
+          role="tabpanel"
+          aria-labelledby="review-panel-tab-beat"
+          hidden={panelTab !== 'beat'}
+        >
+          {#if selectedBeat === null}
+            <div class="beat-empty" data-testid="selected-beat-summary">
+              <p class="beat-empty-title">No beat selected</p>
+              {#if reviewProgress}
+                <div class="review-progress" data-testid="review-progress">
+                  <div
+                    class="review-progress-bar"
+                    role="progressbar"
+                    aria-label="Flagged beats decided"
+                    aria-valuemin={0}
+                    aria-valuemax={reviewProgress.total}
+                    aria-valuenow={reviewProgress.decided}
+                  >
+                    <span class="review-progress-decided" style:width={percent(reviewProgress.decided, reviewProgress.total)}
+                    ></span>
+                    <span class="review-progress-looked" style:width={percent(reviewProgress.looked, reviewProgress.total)}
+                    ></span>
+                  </div>
+                  <p class="review-progress-text">
+                    {reviewProgress.decided.toLocaleString()} of {plural(reviewProgress.total, 'flagged beat')} decided{#if reviewProgress.looked > 0}
+                      &nbsp;· {reviewProgress.looked.toLocaleString()} looked at{/if}
+                  </p>
+                </div>
               {/if}
-            </p>
+              {#if beatsOfInterest.length > 0}
+                <button
+                  type="button"
+                  class="btn btn-primary start-reviewing"
+                  data-testid="start-reviewing-button"
+                  onclick={startReviewing}
+                >
+                  {reviewProgress && reviewProgress.decided + reviewProgress.looked > 0
+                    ? 'Continue reviewing'
+                    : 'Start reviewing'} ({beatsOfInterest.length.toLocaleString()})
+                </button>
+                <p class="placeholder-hint">
+                  Goes to the next flagged beat, like <kbd>N</kbd>. Or click any marker on the graph.
+                </p>
+              {:else}
+                <p class="placeholder-hint">Click a marker on the graph to review that beat.</p>
+              {/if}
+            </div>
+            {#if reportLoaded && reportFocusTs !== null}
+              <!-- The graph stepped to a report beat none of ours sits on, so
+                   there is no selection: say what the report has there. -->
+              <div class="report-focus">
+                <ReportBeatInfo {path} ts={reportFocusTs} refreshToken={reportRefreshToken} />
+              </div>
+            {/if}
+          {:else if persistPending}
+            <p class="text-muted" data-testid="persist-pending">Preparing review data for {channelLabel(fileRow, activeChannel)}…</p>
+          {:else if persistError && lastPersistedChannel !== activeChannel}
+            <div class="banner banner-error" data-testid="persist-error">
+              <p>Could not prepare review data: {persistError}</p>
+              <button
+                type="button"
+                class="btn btn-sm"
+                data-testid="persist-retry-button"
+                onclick={() => ensureChannelPersisted(activeChannel)}
+              >
+                Retry
+              </button>
+            </div>
+          {:else if focusMode}
+            <p class="text-muted" data-testid="beat-panel-in-focus">Beat details are shown on the graph in focus mode.</p>
+          {:else}
+            {#key selectedBeat.ts}
+              {#if reportLoaded}
+                <ReportBeatInfo {path} ts={selectedBeat.ts} refreshToken={reportRefreshToken} />
+              {/if}
+              <BeatCategoryPanel
+                {path}
+                beat={selectedBeat}
+                onUpdated={handleCategoryUpdated}
+                onTouched={handleBeatTouched}
+                onDeleted={handleBeatDeleted}
+              />
+            {/key}
+          {/if}
+        </div>
+      {/if}
+
+      <!-- Graph & data: always mounted (hidden while the Beat tab or the rail
+           shows), so its controls keep their state and stay reachable. -->
+      <div
+        class="beat-panel-content data-panel"
+        id="review-panel-data"
+        role="tabpanel"
+        aria-labelledby="review-panel-tab-data"
+        data-testid="graph-data-panel"
+        hidden={beatPanelCollapsed || panelTab !== 'data'}
+        bind:this={dataPanelEl}
+      >
+        <section class="panel-section" class:flash={flashSection === 'recording'} data-section="recording">
+          <h3 class="panel-section-title">Recording</h3>
+          <div class="panel-field">
+            <span class="panel-field-label">Channel</span>
+            <!-- The select and its rename button are one joined control. A
+                 native <select> shows one plain line, so for a renamed channel
+                 its own text is hidden and a two-line face (name over the grey
+                 original) is laid over it; the real select underneath still
+                 takes every click and key. -->
+            <div class="channel-control">
+              <div class="channel-select-wrap">
+                <select
+                  class="channel-select"
+                  class:has-face={renamed}
+                  data-testid="channel-select"
+                  aria-label="Channel"
+                  bind:value={selectedChannel}
+                  onchange={handleChannelSelectChange}
+                  disabled={!hydrationChecked}
+                >
+                  {#each channels as channel}
+                    {@const label = channelLabel(fileRow, channel)}
+                    <option value={channel}>{label === channel ? channel : `${label} (${channel})`}</option>
+                  {/each}
+                </select>
+                {#if renamed}
+                  <span class="channel-select-face" aria-hidden="true" data-testid="channel-select-face">
+                    <span class="channel-face-name">{selectedLabel}</span>
+                    <span class="channel-face-original">({selectedChannel})</span>
+                  </span>
+                {/if}
+              </div>
+              <button
+                type="button"
+                class="channel-rename"
+                data-testid="channel-rename-button"
+                title="Rename channel"
+                aria-label="Rename channel"
+                onclick={() => (renamingChannel = selectedChannel)}
+              >
+                <Icon name="pencil" size={14} />
+              </button>
+            </div>
           </div>
-          {#if reportLoaded && reportFocusTs !== null}
-            <!-- The graph stepped to a report beat none of ours sits on, so
-                 there is no selection: say what the report has there. -->
-            <div class="report-focus">
-              <ReportBeatInfo {path} ts={reportFocusTs} refreshToken={reportRefreshToken} />
+          {#if renamingChannel}
+            <ChannelRenameDialog {path} channel={renamingChannel} onClose={() => (renamingChannel = null)} />
+          {/if}
+          <div class="panel-field">
+            <span class="panel-field-label" id="review-trace-label">Trace</span>
+            <div class="segmented" role="radiogroup" aria-labelledby="review-trace-label">
+              <label class="segmented-option" class:active={!graphView.showFiltered}>
+                <input
+                  type="radio"
+                  name="review-trace"
+                  data-testid="trace-raw"
+                  checked={!graphView.showFiltered}
+                  onchange={() => setShowFiltered(false)}
+                />
+                Raw
+              </label>
+              <label class="segmented-option" class:active={graphView.showFiltered}>
+                <input
+                  type="radio"
+                  name="review-trace"
+                  data-testid="trace-filtered"
+                  checked={graphView.showFiltered}
+                  onchange={() => setShowFiltered(true)}
+                />
+                Filtered
+              </label>
+            </div>
+            <p class="panel-note">Filtered is the signal beat detection works on.</p>
+          </div>
+        </section>
+
+        <section class="panel-section" class:flash={flashSection === 'saved'} data-section="saved">
+          <h3 class="panel-section-title">Saved review</h3>
+          <p class="panel-stat" data-testid="saved-review-status">
+            {#if persistPending}
+              Saving…
+            {:else if persistError}
+              <span class="text-danger">Not saved: {persistError}</span>
+              <button
+                type="button"
+                class="btn btn-sm saved-retry"
+                data-testid="saved-review-retry"
+                onclick={() => void persistChannelData(activeChannel)}
+              >
+                Try again
+              </button>
+            {:else if savedOnScreen}
+              Saved on this computer{#if beatTotals}: {plural(beatTotals.total, 'beat')},
+                {beatTotals.reviewed.toLocaleString()} reviewed{/if}.
+            {:else}
+              Nothing saved yet. The review is saved once you select a beat.
+            {/if}
+          </p>
+          {#if reviewSource.sourceReport}
+            <p class="panel-note">
+              Taken from report <strong title={reviewSource.sourceReport}>{fileNameOf(reviewSource.sourceReport)}</strong
+              >{#if reviewSource.sourceReportAt}&nbsp;on {formatDate(reviewSource.sourceReportAt)}{/if}.
+            </p>
+          {/if}
+          <ReviewBackupControl
+            {path}
+            inline
+            sourceReport={reviewSource.sourceReport}
+            sourceReportAt={reviewSource.sourceReportAt}
+            backups={reviewSource.backups}
+            restoring={restoringBackup}
+            error={restoreError}
+            channelName={(channel) => channelLabel(fileRow, channel)}
+            onRestore={handleRestoreBackup}
+          />
+          {#if lastPersistedChannel !== null}
+            <div class="panel-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                data-testid="start-fresh-button"
+                title="Discard the saved review for this file and detect again from scratch (a backup is kept)"
+                disabled={discarding || restoringBackup}
+                onclick={() => void requestStartFresh()}
+              >
+                {discarding ? 'Starting fresh…' : 'Start fresh'}
+              </button>
             </div>
           {/if}
-        {:else if persistPending}
-          <p class="text-muted" data-testid="persist-pending">Preparing review data for {channelLabel(fileRow, activeChannel)}…</p>
-        {:else if persistError && lastPersistedChannel !== activeChannel}
-          <div class="banner banner-error" data-testid="persist-error">
-            <p>Could not prepare review data: {persistError}</p>
+        </section>
+
+        <section class="panel-section" class:flash={flashSection === 'detection'} data-section="detection">
+          <h3 class="panel-section-title">Beat detection</h3>
+          {#if detection.status === 'pending'}
+            <div class="detection-summary text-muted" data-testid="detection-summary">
+              <span class="spinner" aria-hidden="true"></span>
+              {#if fileRow?.status === 'queued'}
+                beat detection is queued…
+              {:else}
+                detecting beats for {channelLabel(fileRow, selectedChannel)}…
+              {/if}
+            </div>
+          {:else if detection.status === 'ok'}
+            {@const detail = [
+              detection.meanHr !== null ? `mean HR ${formatHeartRate(detection.meanHr)} bpm` : null,
+              detection.duration !== null ? `duration ${formatDuration(detection.duration)}` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+            <div
+              class="detection-summary detection-stats"
+              data-testid="detection-summary"
+              title="Mean HR is the average of each beat's rate (60 ÷ its RR interval in seconds). Duration is the time from the first to the last detected beat."
+            >
+              <span class="detection-stat-primary">{detection.count} beats detected</span>
+              {#if detail}<span class="detection-stat-detail text-muted">{detail}</span>{/if}
+            </div>
+          {:else if detection.status === 'error'}
+            <div class="detection-summary text-danger" data-testid="detection-summary">
+              detection failed: {detection.error}
+            </div>
+          {/if}
+          <div class="panel-actions">
             <button
               type="button"
               class="btn btn-sm"
-              data-testid="persist-retry-button"
-              onclick={() => ensureChannelPersisted(activeChannel)}
+              data-testid="rerun-detection-button"
+              disabled={!hydrationChecked || detection.status === 'pending'}
+              onclick={() => void requestRerunDetection()}
             >
-              Retry
+              <Icon name="refresh-cw" size={14} /> Re-run detection
             </button>
           </div>
-        {:else if focusMode}
-          <p class="text-muted" data-testid="beat-panel-in-focus">Beat details are shown on the graph in focus mode.</p>
-        {:else}
-          {#key selectedBeat.ts}
-            {#if reportLoaded}
-              <ReportBeatInfo {path} ts={selectedBeat.ts} refreshToken={reportRefreshToken} />
-            {/if}
-            <BeatCategoryPanel
-              {path}
-              beat={selectedBeat}
-              onUpdated={handleCategoryUpdated}
-              onTouched={handleBeatTouched}
-              onDeleted={handleBeatDeleted}
-            />
-          {/key}
-        {/if}
-      </div>
+          {@render settingsDetails('beat')}
+        </section>
 
-      <!-- Pinned to the bottom-right of the beat-detail panel, per explicit
-           request — it was easy to miss up in the top toolbar next to the
-           channel select. -->
-      <div class="beat-panel-footer">
-        {#if report.status === 'generating'}
-          <span class="report-status text-muted" data-testid="report-generating">Generating report…</span>
-        {:else if report.status === 'ok'}
-          <p class="report-status text-success" data-testid="report-success">Report saved to {report.outputPath}</p>
-        {:else if report.status === 'error'}
-          <p class="report-status text-danger" data-testid="report-error">Report generation failed: {report.error}</p>
-        {/if}
-        <button
-          type="button"
-          class="btn btn-primary"
-          data-testid="generate-report-button"
-          disabled={report.status === 'generating'}
-          onclick={handleGenerateReport}
-        >
-          Generate Report
-        </button>
+        <!-- `disabled={!hydrationChecked}`: `activeChannel` still holds
+             `defaultChannel` until the mount-time hydration resolves, so a run
+             started before that would go to the wrong channel on reopen. -->
+        <section class="panel-section" class:flash={flashSection === 'arrhythmia'} data-section="arrhythmia">
+          <h3 class="panel-section-title">Arrhythmia detection</h3>
+          <p class="panel-stat" data-testid="arrhythmia-summary">{arrhythmiaSummary}</p>
+          <ArrhythmiaControls
+            {path}
+            channel={activeChannel}
+            onComplete={handleArrhythmiaComplete}
+            disabled={!hydrationChecked || autoArrhythmiaRunning}
+            done={arrhythmiaDone}
+            showLabel={false}
+          />
+          {#if autoArrhythmiaRunning}
+            <span class="text-muted panel-stat" data-testid="auto-arrhythmia-running">
+              <span class="spinner spinner-sm" aria-hidden="true"></span> Finding beats of interest…
+            </span>
+          {/if}
+          {@render settingsDetails('arrhythmia')}
+        </section>
+
+        <section class="panel-section" class:flash={flashSection === 'report'} data-section="report">
+          <h3 class="panel-section-title">Report</h3>
+          <p class="panel-note">
+            Load an .xlsx report to compare with your review, or to use as it. <em>Generate report</em> (top right)
+            saves your review as one.
+          </p>
+          <ReportControl {path} inline onUseAsReview={() => (useAsReviewRequested = true)} />
+        </section>
+
+        <section class="panel-section" class:flash={flashSection === 'display'} data-section="display">
+          <h3 class="panel-section-title">Display</h3>
+          <div class="panel-field">
+            <span class="panel-field-label">Time format</span>
+            <TimeFormatChoice testidPrefix="panel-" compact />
+          </div>
+          <label class="panel-field">
+            <span class="panel-field-label">Opening view (seconds)</span>
+            <input
+              type="number"
+              class="panel-number"
+              data-testid="panel-initial-window-input"
+              step="0.5"
+              min={MIN_INITIAL_WINDOW_SECONDS}
+              max={MAX_INITIAL_WINDOW_SECONDS}
+              value={graphPrefs.initialWindowSeconds}
+              onchange={(event) => applyInitialWindow(event.currentTarget)}
+            />
+          </label>
+          {#if initialWindowError}<p class="text-danger panel-note">{initialWindowError}</p>{/if}
+          <p class="panel-note">How much of the recording the graph shows when a file or channel opens.</p>
+        </section>
       </div>
-      {/if}
-    </div>
+    </aside>
+
+    {#snippet settingsDetails(kind: SettingsKind)}
+      {@const differ = differCount(path, kind)}
+      <details class="settings-details" data-testid={`${kind}-settings-details`} ontoggle={onSettingsToggle}>
+        <summary>
+          <span>Settings for this recording</span>
+          {#if differ > 0}
+            <span class="differ-badge" data-testid={`${kind}-settings-differ`} title="Settings that differ from the defaults"
+              >{differ} changed</span
+            >
+          {/if}
+        </summary>
+        <div class="settings-details-body">
+          {#if recordingSettings[path]}
+            <p class="panel-note">
+              {kind === 'beat'
+                ? 'Used when beats are detected again for this recording.'
+                : 'Used by the arrhythmia runs for this recording.'}
+              Other recordings use Settings › Detection defaults.
+            </p>
+            {#if kind === 'beat'}
+              <DetectionSettingsFields
+                bind:beat={recordingSettings[path].beat}
+                show="beat"
+                testidPrefix="recording-"
+                compact
+                onedit={() => markCustom(path, 'beat')}
+              />
+            {:else}
+              <DetectionSettingsFields
+                bind:arrhythmia={recordingSettings[path].arrhythmia}
+                show="arrhythmia"
+                testidPrefix="recording-"
+                compact
+                onedit={() => markCustom(path, 'arrhythmia')}
+              />
+            {/if}
+            <div class="panel-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                data-testid={`${kind}-settings-reset`}
+                disabled={differ === 0}
+                onclick={() => resetToDefaults(path, kind)}
+              >
+                Reset to defaults
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                data-testid={`${kind}-settings-use-as-default`}
+                title="Make these the defaults every recording is detected with"
+                disabled={differ === 0 || savingDefaults !== null}
+                onclick={() => void useAsDefault(kind)}
+              >
+                {savingDefaults === kind ? 'Saving…' : 'Use as default'}
+              </button>
+            </div>
+            {#if defaultsError?.kind === kind}<p class="text-danger panel-note">{defaultsError.message}</p>{/if}
+          {:else if detectionDefaults.error}
+            <p class="text-danger panel-note">{detectionDefaults.error}</p>
+          {:else}
+            <p class="text-muted panel-note">Loading…</p>
+          {/if}
+        </div>
+      </details>
+    {/snippet}
   </div>
 
   {#if dragging && !reportDialogOpen}
@@ -2349,6 +2734,10 @@
         onReplace={handleReportReplace}
       />
     {/key}
+  {/if}
+
+  {#if shortcutsOpen}
+    <ShortcutsSheet onClose={() => (shortcutsOpen = false)} />
   {/if}
 </div>
 
@@ -2461,51 +2850,67 @@
     flex: 1;
   }
 
-  /* Named size container: the toolbar (and ArrhythmiaControls inside it)
-     adapts to the bar's own width, not the window's, so it also responds to
-     the sidebar and the beat panel taking space. */
-  .review-toolbar-wrap {
-    container: review-toolbar / inline-size;
-    position: relative;
-  }
-
-  /* Folded: the bar's controls open over the graph (the summary line keeps
-     its place), so the graph never jumps as they come and go. */
-  .toolbar-folded .review-toolbar {
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    z-index: 40;
-    box-shadow: var(--shadow-md);
-  }
-
-  .toolbar-folded:not(.toolbar-open) .review-toolbar {
-    display: none;
-  }
-
-  .toolbar-summary {
+  /* One line above the graph: the recording at a glance, then the actions. */
+  .status-line {
     display: flex;
     align-items: center;
-    gap: var(--space-5);
-    min-height: 34px;
-    padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
+    gap: var(--space-3);
+    min-height: 38px;
+    padding: var(--space-1) var(--space-2) var(--space-1) var(--space-1);
     background: var(--color-surface);
     border: 1px solid var(--color-border);
     border-radius: var(--radius-md);
     font-size: var(--font-size-sm);
-    overflow: hidden;
-    cursor: default;
   }
 
-  .summary-item {
-    display: inline-flex;
-    align-items: baseline;
-    gap: var(--space-2);
+  .status-segments {
+    flex: 1;
+    display: flex;
+    align-items: center;
     min-width: 0;
+    overflow: hidden;
   }
 
-  .summary-label {
+  .status-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+    flex-shrink: 1;
+    padding: var(--space-1) var(--space-3);
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--color-text);
+    white-space: nowrap;
+    transition: background var(--transition-fast);
+  }
+
+  /* A thin rule between two parts. */
+  .status-seg + .status-seg {
+    position: relative;
+  }
+
+  .status-seg + .status-seg::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 25%;
+    bottom: 25%;
+    width: 1px;
+    background: var(--color-border);
+  }
+
+  .status-seg:hover {
+    background: var(--color-surface-hover);
+  }
+
+  .status-seg :global(svg) {
+    flex-shrink: 0;
+    color: var(--color-text-muted);
+  }
+
+  .status-seg-label {
     flex-shrink: 0;
     font-size: 0.7rem;
     font-weight: 600;
@@ -2514,122 +2919,33 @@
     color: var(--color-text-muted);
   }
 
-  .summary-value {
+  .status-seg-text {
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
-  .toolbar-fold-btn {
+  .status-seg-ok,
+  .status-seg-ok :global(svg) {
+    color: var(--color-success);
+  }
+
+  .status-seg-warn {
+    color: var(--color-danger);
+  }
+
+  .status-actions {
     flex-shrink: 0;
-    margin-left: auto;
-    width: 26px;
-    height: 26px;
-  }
-
-  /* Room for the fold button at every width (beats the narrow layouts' padding). */
-  .review-toolbar.review-toolbar {
-    padding-right: 36px;
-  }
-
-  /* In the full bar: tucked into its top-right corner, out of the groups' way. */
-  .toolbar-fold-btn--corner {
-    position: absolute;
-    top: 4px;
-    right: 4px;
-    margin: 0;
-    width: 22px;
-    height: 22px;
-  }
-
-  @container review-toolbar (max-width: 640px) {
-    .toolbar-summary {
-      gap: var(--space-3);
-    }
-
-    .summary-item:nth-of-type(n + 3) {
-      display: none;
-    }
-  }
-
-  .review-toolbar {
-    position: relative;
     display: flex;
-    /* Top-aligned so every group's heading sits on one line. */
-    align-items: flex-start;
-    /* Spare width is shared out evenly between groups and dividers, so the
-       groups spread across the bar with each rule midway between two. */
-    justify-content: space-between;
-    gap: var(--space-4);
-    background: var(--color-surface);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-md);
-    padding: var(--space-3) var(--space-5);
-  }
-
-  /* Narrower: the beat detection summary moves under its button (the
-     arrhythmia buttons stack too, see ArrhythmiaControls), keeping one row. */
-  @container review-toolbar (min-width: 1001px) and (max-width: 1160px) {
-    .toolbar-group-row {
-      flex-direction: column;
-      align-items: flex-start;
-    }
-  }
-
-  /* Too narrow for one row: an even 2 x 2 grid, no rules. */
-  @container review-toolbar (max-width: 1000px) {
-    .review-toolbar {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: var(--space-3) var(--space-5);
-      padding: var(--space-3) var(--space-4);
-    }
-
-    .toolbar-divider {
-      display: none;
-    }
-  }
-
-  @container review-toolbar (max-width: 640px) {
-    .review-toolbar {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
-
-  /* One labeled group per concern (Channel / Beat detection / Arrhythmia
-     detection) within the single merged toolbar above — a thin
-     `.toolbar-divider` between groups does the job the old two-separate-rows
-     layout used borders/background for, without the extra row of height. */
-  /* Every group: its heading on top, its controls on a row underneath. */
-  .toolbar-group {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--space-1);
+    align-items: center;
+    gap: var(--space-2);
     min-width: 0;
   }
 
-  .toolbar-group-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-  }
-
-  .toolbar-group-label {
-    font-size: 0.75rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--color-text-muted);
-    margin-right: var(--space-1);
-  }
-
-  .toolbar-divider {
-    align-self: stretch;
-    min-height: 24px;
-    width: 1px;
-    background: var(--color-border);
+  .status-actions .report-status {
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .channel-select-wrap {
@@ -2638,12 +2954,18 @@
   }
 
   .channel-control {
-    display: inline-flex;
+    display: flex;
     align-items: stretch;
   }
 
+  .channel-select-wrap {
+    flex: 1;
+    min-width: 0;
+  }
+
   .channel-select {
-    min-width: 160px;
+    width: 100%;
+    min-width: 0;
     border-top-right-radius: 0;
     border-bottom-right-radius: 0;
   }
@@ -2727,7 +3049,7 @@
 
   .detection-summary {
     font-size: var(--font-size-sm);
-    white-space: nowrap;
+    white-space: normal;
   }
 
   .detection-stats {
@@ -2752,7 +3074,7 @@
   .review-main {
     flex: 1;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 280px;
+    grid-template-columns: minmax(0, 1fr) 300px;
     gap: var(--space-3);
     min-height: 0;
     transition: grid-template-columns var(--transition-fast, 150ms ease);
@@ -2813,18 +3135,49 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
+    padding: var(--space-1) var(--space-2);
     border-bottom: 1px solid var(--color-border);
   }
 
   .beat-panel.collapsed .beat-panel-header {
     justify-content: center;
-    border-bottom: none;
   }
 
-  .beat-panel-title {
+  .panel-tabs {
+    flex: 1;
+    display: flex;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+
+  .panel-tab {
+    flex: 1;
+    padding: var(--space-2) var(--space-2);
+    border: none;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--color-text-muted);
     font-size: var(--font-size-sm);
     font-weight: 600;
+    white-space: nowrap;
+    transition: color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .panel-tab:hover {
+    color: var(--color-text);
+  }
+
+  .panel-tab.active {
+    color: var(--color-accent);
+    border-bottom-color: var(--color-accent);
+  }
+
+  .panel-rail {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--space-1);
+    padding: var(--space-2) 0;
   }
 
   .beat-panel-content {
@@ -2833,19 +3186,215 @@
     overflow-y: auto;
   }
 
-  .beat-panel-footer {
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    gap: var(--space-2);
-    padding: var(--space-3) var(--space-4);
-    border-top: 1px solid var(--color-border);
+  /* Author `display` rules would beat the browser's own [hidden] rule. */
+  .beat-panel-content[hidden] {
+    display: none;
   }
 
-  .beat-panel-placeholder {
+  .data-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding: var(--space-3);
+  }
+
+  .panel-section {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-2);
+    padding: var(--space-3);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    transition: border-color 300ms ease, box-shadow 300ms ease;
+  }
+
+  /* Opened from the status line: shown for a moment. */
+  .panel-section.flash {
+    border-color: var(--color-accent);
+    box-shadow: 0 0 0 3px var(--color-accent-soft);
+  }
+
+  .panel-section-title {
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-text-muted);
+  }
+
+  .panel-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .panel-field-label {
+    font-size: 0.8rem;
+    color: var(--color-text-muted);
+  }
+
+  .panel-stat {
     font-size: var(--font-size-sm);
+    line-height: 1.4;
+    white-space: normal;
+  }
+
+  .panel-note {
+    font-size: 0.75rem;
+    line-height: 1.4;
+    color: var(--color-text-muted);
+    white-space: normal;
+  }
+
+  .saved-retry {
+    margin-left: var(--space-2);
+  }
+
+  .panel-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .panel-number {
+    width: 8em;
+  }
+
+  /* Raw / Filtered: two joined toggle buttons. */
+  .segmented {
+    display: inline-flex;
+    align-self: flex-start;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+
+  .segmented-option {
+    display: inline-flex;
+    align-items: center;
+    padding: var(--space-1) var(--space-3);
+    font-size: var(--font-size-sm);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .segmented-option + .segmented-option {
+    border-left: 1px solid var(--color-border);
+  }
+
+  .segmented-option.active {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+    font-weight: 600;
+  }
+
+  .segmented-option input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .segmented-option:focus-within {
+    outline: 2px solid var(--color-accent);
+    outline-offset: -2px;
+  }
+
+  .settings-details {
+    border-top: 1px solid var(--color-border);
+    padding-top: var(--space-2);
+  }
+
+  .settings-details summary {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--font-size-sm);
+    cursor: pointer;
+    list-style: none;
+  }
+
+  .settings-details summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .settings-details summary::before {
+    content: '▸';
+    color: var(--color-text-muted);
+    font-size: 0.7rem;
+    transition: transform var(--transition-fast);
+  }
+
+  .settings-details[open] summary::before {
+    transform: rotate(90deg);
+  }
+
+  .differ-badge {
+    margin-left: auto;
+    padding: 0 var(--space-2);
+    border-radius: 999px;
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+    font-size: 0.7rem;
+    font-weight: 600;
+  }
+
+  .settings-details-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+  }
+
+  /* The Beat tab with no beat selected: progress, and the way in. */
+  .beat-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-3);
+    font-size: var(--font-size-sm);
+  }
+
+  .beat-empty-title {
+    color: var(--color-text-muted);
+  }
+
+  .review-progress {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .review-progress-bar {
+    display: flex;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--color-surface-hover);
+    overflow: hidden;
+  }
+
+  .review-progress-decided {
+    background: var(--color-success);
+  }
+
+  .review-progress-looked {
+    background: var(--color-accent);
+    opacity: 0.55;
+  }
+
+  .review-progress-text {
+    font-size: 0.75rem;
+    color: var(--color-text-muted);
+    white-space: normal;
+  }
+
+  .start-reviewing {
+    align-self: flex-start;
+  }
+
+  .spinner-sm {
+    width: 11px;
+    height: 11px;
   }
 
   @media (max-width: 1024px) {

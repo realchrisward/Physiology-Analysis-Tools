@@ -195,6 +195,14 @@ export interface BeatsOfInterestResult {
   // Typical beat-to-beat interval in seconds (dominant RR mode), or null when
   // there are too few beats to tell. Sizes the focus view around a beat.
   typical_rr?: number | null
+  // Every flagged beat INCLUDING those reviewed as not an arrhythmia, in time
+  // order, with its marker category (a rejected beat shows as normal) and
+  // review state: what the graph steps through when its legend filters.
+  flagged_ts?: number[]
+  flagged_categories?: string[]
+  flagged_review?: string[]
+  // Beats of the whole recording by marker category, then review state.
+  counts?: Record<string, Record<string, number>>
   error: string | null
 }
 

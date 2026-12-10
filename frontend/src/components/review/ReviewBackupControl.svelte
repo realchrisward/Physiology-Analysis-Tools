@@ -20,6 +20,7 @@
     error = null,
     channelName = (channel: string) => channel,
     onRestore,
+    inline = false,
   }: {
     path: string
     // The report the review was taken from, and when (ISO), if it was.
@@ -34,6 +35,9 @@
     // Restores backup `backupId`, keeping the review it swaps out for `days`.
     // Resolves to whether it was restored.
     onRestore: (days: number, backupId: number) => Promise<boolean>
+    // Opens in the flow under the button instead of floating (the review's
+    // side panel, which scrolls and would clip a popover).
+    inline?: boolean
   } = $props()
 
   const uid = $props.id()
@@ -196,7 +200,8 @@
     {#if open}
       <div
         class="rbc-panel"
-        class:align-right={alignRight}
+        class:align-right={alignRight && !inline}
+        class:rbc-panel-inline={inline}
         id={`${uid}-panel`}
         role="dialog"
         aria-label="Your review and its backup"
@@ -386,6 +391,13 @@
     box-shadow: var(--shadow-md);
     font-size: var(--font-size-sm);
     color: var(--color-text);
+  }
+
+  .rbc-panel.rbc-panel-inline {
+    position: static;
+    width: auto;
+    margin-top: var(--space-2);
+    box-shadow: none;
   }
 
   .rbc-panel.align-right {

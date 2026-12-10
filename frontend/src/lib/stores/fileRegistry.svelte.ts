@@ -7,6 +7,7 @@
 // these rows is keyed by path, and Svelte throws on a duplicate key.
 
 import { evictFiles } from '../api/files'
+import { forgetRecordingSettings } from './recordingSettings.svelte'
 import { forgetReportSessions } from './reports.svelte'
 
 export interface FileRow {
@@ -85,6 +86,8 @@ export const reviewNavigation: { seq: number } = $state({ seq: 0 })
 function releaseBackendCopies(paths: string[]): void {
   if (paths.length === 0) return
   forgetReportSessions(paths)
+  // The backend forgets their own detection settings too (see evict).
+  forgetRecordingSettings(paths)
   void evictFiles(paths)
 }
 

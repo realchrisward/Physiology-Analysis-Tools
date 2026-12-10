@@ -49,6 +49,9 @@ class ChannelLabelResult(BaseModel):
 class BeatDetectRequest(BaseModel):
     path: str
     channel: str
+    # The recording's own detection settings; omitted, the session's
+    # defaults (Settings dialog) are used.
+    settings: "BeatSettingsModel | None" = None
 
 
 class Beat(BaseModel):
@@ -80,6 +83,9 @@ class BeatSettingsModel(BaseModel):
     perc_thresh: int | None
 
 
+BeatDetectRequest.model_rebuild()
+
+
 class ArrhythmiaSettingsModel(BaseModel):
     bradycardia_absolute_hr: int
     tachycardia_absolute_hr: int
@@ -101,6 +107,8 @@ class ArrhythmiaDetectRequest(BaseModel):
     path: str
     channel: str
     method: str
+    # As for BeatDetectRequest.settings.
+    settings: ArrhythmiaSettingsModel | None = None
 
 
 class ArrhythmiaBeat(BaseModel):
@@ -173,6 +181,16 @@ class BeatsOfInterestResult(BaseModel):
     # mode, not clipped to any species range), so the graph can size its
     # focus view to a number of beats. None when there are too few beats.
     typical_rr: float | None = None
+    # Every beat the detector (or the reviewer) flagged, INCLUDING those
+    # reviewed as not an arrhythmia, with what the graph shows for each:
+    # its marker's category (a rejected beat shows as normal) and review
+    # state. The graph steps through these when its legend filters by
+    # beat type or review status.
+    flagged_ts: list[float] = []
+    flagged_categories: list[str] = []
+    flagged_review: list[str] = []
+    # Beats of the whole recording by marker category, then review state.
+    counts: dict[str, dict[str, int]] = {}
     error: str | None = None
 
 

@@ -5,6 +5,7 @@ import pandas
 from fastapi import APIRouter, Request
 from physiology_analysis_tools.modules import heartbeat_detection
 
+from backend import recording_settings
 from backend.models import ChannelWindowResult
 
 router = APIRouter(prefix="/channels", tags=["channels"])
@@ -95,7 +96,7 @@ def get_filtered_channel(request, path, channel, cache_entry):
     against, and avoids filter edge artefacts appearing at the boundaries of
     whatever range the user happens to have panned to.
     """
-    settings = request.app.state.beat_settings
+    settings = recording_settings.beat_settings_for(request.app.state, path)
     order = settings.ecg_filt_order
     cutoff = settings.ecg_filt_cutoff
 
@@ -159,7 +160,7 @@ def get_channel_window(
     # The filter parameters are part of the key, not just the `filtered`
     # flag: editing the beat-detection filter settings must not keep serving
     # a window that was filtered with the previous cutoff.
-    beat_settings = request.app.state.beat_settings
+    beat_settings = recording_settings.beat_settings_for(request.app.state, path)
     filter_params = (
         (beat_settings.ecg_filt_order, beat_settings.ecg_filt_cutoff)
         if filtered

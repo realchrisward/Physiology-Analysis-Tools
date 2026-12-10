@@ -10,6 +10,9 @@
   import type { ArrhythmiaSettingsModel, BeatSettingsModel, DatabaseInfoResult } from '../../lib/api/types'
   import { formatBytes } from '../../lib/format'
   import Icon from '../shared/Icon.svelte'
+  import DetectionSettingsFields from './DetectionSettingsFields.svelte'
+  import TimeFormatChoice from './TimeFormatChoice.svelte'
+  import { setDetectionDefaults } from '../../lib/stores/recordingSettings.svelte'
   import { setTheme, themeState, type ThemeMode } from '../../lib/stores/theme.svelte'
   import {
     DEFAULT_INITIAL_WINDOW_SECONDS,
@@ -37,7 +40,7 @@
 
   type TabId = 'general' | 'review' | 'appearance' | 'database'
   const TABS: { id: TabId; label: string; icon: string }[] = [
-    { id: 'general', label: 'General', icon: 'settings' },
+    { id: 'general', label: 'Detection defaults', icon: 'settings' },
     { id: 'review', label: 'Review', icon: 'check-circle' },
     { id: 'appearance', label: 'Appearance', icon: 'monitor' },
     { id: 'database', label: 'Database', icon: 'folder' },
@@ -223,6 +226,9 @@
         saveError = result.error ?? 'Failed to save settings'
         return
       }
+      // Recordings that follow the defaults (no settings of their own in the
+      // review's Graph & data panel) use the new ones from now on.
+      setDetectionDefaults(result.settings ?? { beat, arrhythmia })
       onClose()
     } finally {
       saveState = 'idle'
@@ -303,164 +309,11 @@
           {:else if loadState === 'error'}
             <p data-testid="settings-load-error" class="text-danger">Failed to load settings: {loadError}</p>
           {:else}
-            <fieldset>
-              <legend>Beat detection</legend>
-
-              <label class="field">
-                Minimum RR interval (ms)
-                <input data-testid="beat-min-rr-input" type="number" bind:value={beat.min_RR} />
-              </label>
-
-              <label class="field field-inline">
-                <input data-testid="beat-ecg-invert-input" type="checkbox" bind:checked={beat.ecg_invert} />
-                Invert ECG
-              </label>
-
-              <label class="field field-inline">
-                <input
-                  data-testid="beat-auto-detect-invert-input"
-                  type="checkbox"
-                  bind:checked={beat.auto_detect_invert}
-                />
-                Auto-detect inversion
-              </label>
-
-              <label class="field field-inline">
-                <input data-testid="beat-ecg-filter-input" type="checkbox" bind:checked={beat.ecg_filter} />
-                Filter ECG
-              </label>
-
-              <label class="field">
-                Filter order
-                <input data-testid="beat-ecg-filt-order-input" type="number" bind:value={beat.ecg_filt_order} />
-              </label>
-
-              <label class="field">
-                Filter cutoff (Hz)
-                <input data-testid="beat-ecg-filt-cutoff-input" type="number" bind:value={beat.ecg_filt_cutoff} />
-              </label>
-
-              <label class="field">
-                Absolute threshold
-                <input data-testid="beat-abs-thresh-input" type="number" bind:value={beat.abs_thresh} />
-              </label>
-
-              <label class="field">
-                Percentile threshold
-                <input data-testid="beat-perc-thresh-input" type="number" bind:value={beat.perc_thresh} />
-              </label>
-            </fieldset>
-
-            <fieldset>
-              <legend>Arrhythmia detection</legend>
-
-              <label class="field">
-                Bradycardia absolute HR
-                <input
-                  data-testid="arrhythmia-bradycardia-absolute-hr-input"
-                  type="number"
-                  bind:value={arrhythmia.bradycardia_absolute_hr}
-                />
-              </label>
-
-              <label class="field">
-                Tachycardia absolute HR
-                <input
-                  data-testid="arrhythmia-tachycardia-absolute-hr-input"
-                  type="number"
-                  bind:value={arrhythmia.tachycardia_absolute_hr}
-                />
-              </label>
-
-              <label class="field">
-                Skipped beat multiple of RR
-                <input
-                  data-testid="arrhythmia-skipped-beat-multiple-rr-input"
-                  type="number"
-                  bind:value={arrhythmia.skipped_beat_multiple_rr}
-                />
-              </label>
-
-              <label class="field">
-                Premature beat multiple of RR
-                <input
-                  data-testid="arrhythmia-premature-beat-multiple-rr-input"
-                  type="number"
-                  bind:value={arrhythmia.premature_beat_multiple_rr}
-                />
-              </label>
-
-              <p class="field-group-note">
-                Beat shape analysis — each beat is cut into an epoch sized from
-                this recording's own dominant RR interval, then compared by shape.
-              </p>
-
-              <label class="field">
-                Beat window (multiples of RR)
-                <input data-testid="arrhythmia-beat-window-input" type="number" step="0.1" bind:value={arrhythmia.beat_window} />
-              </label>
-
-              <label class="field">
-                Window bias (-1 before beat … 1 after)
-                <input
-                  data-testid="arrhythmia-beat-window-bias-input"
-                  type="number"
-                  step="0.1"
-                  bind:value={arrhythmia.beat_window_bias}
-                />
-              </label>
-
-              <label class="field">
-                Epoch length (samples)
-                <input data-testid="arrhythmia-beat-length-input" type="number" bind:value={arrhythmia.beat_length} />
-              </label>
-
-              <label class="field">
-                RR distribution smoothing
-                <input
-                  data-testid="arrhythmia-kde-bandwidth-input"
-                  type="number"
-                  step="0.01"
-                  bind:value={arrhythmia.kde_bandwidth}
-                />
-              </label>
-
-              <label class="field">
-                Shortest plausible RR (s)
-                <input data-testid="arrhythmia-min-rr-input" type="number" step="0.01" bind:value={arrhythmia.min_rr} />
-              </label>
-
-              <label class="field">
-                Longest plausible RR (s)
-                <input data-testid="arrhythmia-max-rr-input" type="number" step="0.01" bind:value={arrhythmia.max_rr} />
-              </label>
-
-              <label class="field field-inline">
-                <input data-testid="arrhythmia-eps-auto-input" type="checkbox" bind:checked={arrhythmia.eps_auto} />
-                Scale cluster threshold to each recording (recommended)
-              </label>
-
-              {#if arrhythmia.eps_auto}
-                <label class="field">
-                  Outlier sensitivity (percentile)
-                  <input
-                    data-testid="arrhythmia-eps-percentile-input"
-                    type="number"
-                    bind:value={arrhythmia.eps_percentile}
-                  />
-                </label>
-              {:else}
-                <label class="field">
-                  Cluster radius (eps)
-                  <input data-testid="arrhythmia-eps-input" type="number" step="0.01" bind:value={arrhythmia.eps} />
-                </label>
-              {/if}
-
-              <label class="field">
-                Minimum samples per cluster
-                <input data-testid="arrhythmia-min-samples-input" type="number" bind:value={arrhythmia.min_samples} />
-              </label>
-            </fieldset>
+            <p class="field-group-note detection-defaults-note">
+              Every recording is detected with these, unless it has settings of its own (Graph &amp; data panel
+              while reviewing it).
+            </p>
+            <DetectionSettingsFields bind:beat bind:arrhythmia />
           {/if}
         </div>
       {:else if activeTab === 'review'}
@@ -522,6 +375,11 @@
                 </button>
               {/each}
             </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Time format</legend>
+            <TimeFormatChoice />
           </fieldset>
 
           <fieldset>
@@ -811,6 +669,10 @@
 
   .settings-footer-spacer {
     flex: 1;
+  }
+
+  .field-group-note.detection-defaults-note {
+    margin: 0 0 var(--space-3);
   }
 
   .field-group-note {

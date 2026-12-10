@@ -38,12 +38,14 @@ export const CATEGORY_COLOR_VAR: Record<ReassignableCategory, string> = {
   other_arrhythmia: '--color-cat-other',
 }
 
-export type MarkerShape = 'circle' | 'square' | 'triangle' | 'diamond' | 'cross' | 'plus'
+export type MarkerShape = 'circle' | 'bar' | 'square' | 'triangle' | 'diamond' | 'cross' | 'plus'
 
 // Shape is the colorblind/black-&-white-theme-safe distinguisher — color
-// alone is never the only signal telling two categories apart.
+// alone is never the only signal telling two categories apart, so no two
+// beat types share a shape. The circle is Normal's alone (Bradycardia used
+// to share it, which made the two identical in the black & white theme).
 export const CATEGORY_SHAPE: Record<ReassignableCategory, MarkerShape> = {
-  bradycardia_absolute: 'circle',
+  bradycardia_absolute: 'bar',
   tachycardia_absolute: 'triangle',
   skipped_beat: 'square',
   prem_beat: 'diamond',
@@ -60,7 +62,7 @@ export const DISPLAY_CATEGORIES: DisplayCategory[] = ['normal', 'unevaluated', .
 
 export const DISPLAY_CATEGORY_LABELS: Record<DisplayCategory, string> = {
   normal: 'Normal',
-  unevaluated: 'Not yet evaluated',
+  unevaluated: 'Not analysed yet',
   ...CATEGORY_LABELS,
 }
 
@@ -80,21 +82,43 @@ interface CategoryFlags {
   other_arrhythmia?: boolean | null
 }
 
-// Every (category, reviewed) combination the graph renders as its own uPlot
-// marker series — 16 total (8 display categories × reviewed/unreviewed).
-// Fixed order/keys shared between `buildBeatAlignedData` (which produces
-// one y-array per key) and the chart's own series/data array construction,
-// so the two always line up positionally.
+// A beat's review status, as stored (`review_state`): not looked at yet,
+// looked at without a decision, or decided Arrhythmia / Not arrhythmia.
+export type ReviewStatus = 'unreviewed' | 'reviewed' | 'confirmed' | 'rejected'
+
+export const REVIEW_STATUSES: readonly ReviewStatus[] = ['unreviewed', 'reviewed', 'confirmed', 'rejected']
+
+/** A beat's review status; anything missing or unknown counts as unreviewed. */
+export function reviewStatusOf(beat: { review_state?: string | null }): ReviewStatus {
+  const state = beat.review_state
+  return state === 'reviewed' || state === 'confirmed' || state === 'rejected' ? state : 'unreviewed'
+}
+
+// How far the review of a beat has got, which its marker's fill shows: hollow
+// while unreviewed, lightly filled once looked at, solid once decided.
+// Shape and color say what the beat is; the fill says where the review is.
+export type ReviewLevel = 'unreviewed' | 'reviewed' | 'decided'
+
+export const REVIEW_LEVELS: readonly ReviewLevel[] = ['unreviewed', 'reviewed', 'decided']
+
+export function reviewLevelOf(status: ReviewStatus): ReviewLevel {
+  return status === 'confirmed' || status === 'rejected' ? 'decided' : status
+}
+
+// Every (category, review level) combination the graph renders as its own
+// uPlot marker series — 24 total (8 display categories × 3 levels). Fixed
+// order/keys shared between `buildBeatAlignedData` (which produces one
+// y-array per key) and the chart's own series/data array construction, so
+// the two always line up positionally.
 export interface MarkerBucket {
   category: DisplayCategory
-  reviewed: boolean
+  level: ReviewLevel
   key: string
 }
 
-export const MARKER_BUCKETS: MarkerBucket[] = DISPLAY_CATEGORIES.flatMap((category) => [
-  { category, reviewed: false, key: `${category}|unreviewed` },
-  { category, reviewed: true, key: `${category}|reviewed` },
-])
+export const MARKER_BUCKETS: MarkerBucket[] = DISPLAY_CATEGORIES.flatMap((category) =>
+  REVIEW_LEVELS.map((level) => ({ category, level, key: `${category}|${level}` })),
+)
 
 /**
  * The ONE category used to color/shape a beat's marker on the graph. A beat

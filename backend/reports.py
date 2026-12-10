@@ -34,6 +34,7 @@ import openpyxl
 import pandas as pd
 from fastapi import APIRouter, Request
 
+from backend import recording_settings
 from backend import categories, db
 from backend.locks import bump_beat_epoch, path_lock
 from backend.models import (
@@ -1760,6 +1761,7 @@ def _apply_report_locked(payload: ReportApplyRequest, state) -> ReportApplyResul
     state.beat_cache[path] = frame
     state.typical_rr_cache.pop(path, None)
     getattr(state, "fresh_beats", set()).discard(path)
+    recording_settings.forget_used(state, path)
     bump_beat_epoch(state, path)
     _generations(state).remove(state.report_cache, path)
 

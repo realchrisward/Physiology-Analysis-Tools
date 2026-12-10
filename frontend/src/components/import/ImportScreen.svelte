@@ -433,6 +433,7 @@
       <ActiveFilterChips
         filter={homeFilter}
         defaultSort={DEFAULT_SORT}
+        sortKeys={SORT_KEYS}
         statusLabels={STATUS_LABELS}
         testid="home-active-filters"
       />

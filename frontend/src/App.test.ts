@@ -194,8 +194,9 @@ describe('App', () => {
     })
 
     // Now open the OTHER file directly from the sidebar, without going back
-    // to the Welcome screen first.
-    const bRow = screen.getAllByTestId('file-row').find((row) => row.textContent?.includes('b.txt'))
+    // to the Welcome screen first. (Reviewing folds the sidebar to its rail,
+    // where a row shows its file name as its tooltip.)
+    const bRow = screen.getAllByTestId('file-row').find((row) => row.getAttribute('title')?.includes('b.txt'))
     await fireEvent.click(bRow!)
 
     await waitFor(() => {

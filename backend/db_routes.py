@@ -12,6 +12,7 @@ from physiology_analysis_tools.modules import (
     ml_tools,
 )
 
+from backend import recording_settings
 from backend import beat_editing, categories, db
 from backend.locks import bump_beat_epoch, path_lock
 from backend.models import (
@@ -56,6 +57,16 @@ from backend.models import (
 router = APIRouter(prefix="/files", tags=["persistence"])
 
 REASSIGNABLE_CATEGORIES = set(categories.REASSIGNABLE_CATEGORIES)
+
+
+def _json_or_none(raw: str | None):
+    """A saved settings snapshot, or None when there is none (or it is unreadable)."""
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 @router.get("/state", response_model=FileStateResult)
@@ -109,6 +120,13 @@ def get_file_state(path: str, request: Request) -> FileStateResult:
                         request.app.state.beat_cache[path] = _cache_frame(beat_rows)
                         # The frame is the saved one again, not a detection.
                         getattr(request.app.state, "fresh_beats", set()).discard(path)
+                        recording_settings.forget_used(request.app.state, path)
+                        recording_settings.adopt_saved(
+                            request.app.state,
+                            path,
+                            _json_or_none(row["beat_settings_json"]),
+                            _json_or_none(row["arrhythmia_settings_json"]),
+                        )
                         # The saved review is what the technician continues: a
                         # detection still running from the import must not
                         # replace it in memory when it lands (see
@@ -424,6 +442,7 @@ def restore_backup(payload: RestoreBackupRequest, request: Request) -> RestoreBa
             state.beat_cache.pop(payload.path, None)
         state.typical_rr_cache.pop(payload.path, None)
         getattr(state, "fresh_beats", set()).discard(payload.path)
+        recording_settings.forget_used(state, payload.path)
         bump_beat_epoch(state, payload.path)
         return RestoreBackupResult(status="ok", kept=kept_info)
 
@@ -590,15 +609,37 @@ def _persist_beats_locked(
                     db.BACKUP_REASON_CHANNEL if switching else db.BACKUP_REASON_REDETECT,
                 )
         provenance = {}
+        # Likewise the arrhythmia settings: those of the last run, else the
+        # saved ones stay.
+        arrhythmia_used = recording_settings.used(
+            request.app.state, payload.path, "arrhythmia"
+        )
+        if arrhythmia_used is not None:
+            provenance["arrhythmia_settings_json"] = json.dumps(arrhythmia_used)
+        elif existing is None or existing["arrhythmia_settings_json"] is None:
+            provenance["arrhythmia_settings_json"] = json.dumps(
+                recording_settings.arrhythmia_settings_for(
+                    request.app.state, payload.path
+                ).__dict__
+            )
         if not from_report or fresh:
             # The beats are this channel's detection: it and the settings that
             # made it are what the review is now. (Beats still the report's
             # stay on the channel they were saved against: a save racing the
             # replace must not move them.)
             provenance["channel"] = payload.channel
-            provenance["beat_settings_json"] = json.dumps(
-                request.app.state.beat_settings.__dict__
-            )
+            # The settings that made these beats: recorded when they were
+            # detected, kept when they are the saved beats again (a later
+            # save must not stamp whatever the defaults are by then).
+            beat_used = recording_settings.used(request.app.state, payload.path, "beat")
+            if fresh or existing is None or existing["beat_settings_json"] is None:
+                provenance["beat_settings_json"] = json.dumps(
+                    beat_used
+                    if beat_used is not None
+                    else recording_settings.beat_settings_for(
+                        request.app.state, payload.path
+                    ).__dict__
+                )
         if from_report and fresh:
             provenance.update(source_report=None, source_report_at=None)
         file_id = db.upsert_file(
@@ -606,9 +647,6 @@ def _persist_beats_locked(
             payload.path,
             imported.size,
             imported.modified_time,
-            arrhythmia_settings_json=json.dumps(
-                request.app.state.arrhythmia_settings.__dict__
-            ),
             commit=False,
             **provenance,
         )

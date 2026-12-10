@@ -2,6 +2,7 @@ import os
 
 from fastapi import APIRouter, Request
 
+from backend import recording_settings
 from backend import db
 from backend.channel_selection import NON_SIGNAL_CHANNELS, select_default_channel
 from backend.extractors import extract_dataframe
@@ -163,6 +164,7 @@ def evict_files(payload: EvictRequest, request: Request) -> EvictResult:
                 for cache in (state.window_cache, state.filtered_signal_cache):
                     if drop_path_keys(cache, path):
                         found = True
+                recording_settings.forget(state, path)
                 if found:
                     evicted += 1
     except Exception as e:

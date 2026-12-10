@@ -4,7 +4,7 @@ import pandas as pd
 from fastapi import APIRouter, Request
 from physiology_analysis_tools.modules import arrhythmia_detection
 
-from backend import categories
+from backend import categories, recording_settings
 from backend.locks import path_lock
 from backend.models import (
     ArrhythmiaBeat,
@@ -37,6 +37,19 @@ def detect_arrhythmias(
     # its result over the frame it started from. Those edits now wait here and
     # apply on top of the new result instead. (Window reads don't take the
     # lock: they keep serving the previous frame until this one is swapped in.)
+    override = None
+    if payload.settings is not None:
+        if (
+            payload.settings.bradycardia_absolute_hr
+            >= payload.settings.tachycardia_absolute_hr
+        ):
+            return ArrhythmiaDetectionResult(
+                status="error",
+                error="Bradycardia HR must be less than tachycardia HR",
+            )
+        override = recording_settings.arrhythmia_settings_from(payload.settings)
+    settings = override or request.app.state.arrhythmia_settings
+
     with path_lock(payload.path):
         beat_df = request.app.state.beat_cache.get(payload.path)
         if beat_df is None:
@@ -55,7 +68,7 @@ def detect_arrhythmias(
         try:
             df = arrhythmia_detection.call_arrhythmias(
                 beat_df.copy(),
-                request.app.state.arrhythmia_settings,
+                settings,
                 signals=cache_entry["df"],
                 selected_signal=payload.channel,
                 selected_time=cache_entry["time_column"],
@@ -88,6 +101,9 @@ def detect_arrhythmias(
             ].fillna(False).astype(bool).any(axis=1)
 
         request.app.state.beat_cache[payload.path] = df
+        recording_settings.record_arrhythmia_run(
+            request.app.state, payload.path, override
+        )
 
     beats = []
     for row in df.itertuples():

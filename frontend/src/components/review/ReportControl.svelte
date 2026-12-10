@@ -27,7 +27,13 @@
   // here, change it, adopt it as the review, or remove it. All state is the
   // shared `reports` store's (keyed by recording path), so this component only
   // renders it and issues the actions.
-  let { path, onUseAsReview }: { path: string; onUseAsReview?: () => void } = $props()
+  // `inline`: the details open in the flow under the chip instead of floating
+  // (the review's side panel, which scrolls and would clip a popover).
+  let {
+    path,
+    onUseAsReview,
+    inline = false,
+  }: { path: string; onUseAsReview?: () => void; inline?: boolean } = $props()
 
   const uid = $props.id()
 
@@ -263,7 +269,8 @@
       {#if popoverOpen}
         <div
           class="details"
-          class:align-right={alignRight}
+          class:align-right={alignRight && !inline}
+          class:details-inline={inline}
           id={`${uid}-details`}
           data-testid="report-details"
           role="region"
@@ -619,6 +626,15 @@
     background: var(--color-surface-raised);
     box-shadow: var(--shadow-md);
     font-size: var(--font-size-sm);
+  }
+
+  .details.details-inline {
+    position: static;
+    width: auto;
+    max-width: none;
+    max-height: none;
+    margin-top: var(--space-2);
+    box-shadow: none;
   }
 
   .details.align-right {

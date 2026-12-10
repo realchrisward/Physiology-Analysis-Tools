@@ -1,9 +1,10 @@
+import numpy as np
 import pandas as pd
 from fastapi import APIRouter, Request
 
 from physiology_analysis_tools.modules import ml_tools
 
-from backend import categories
+from backend import categories, recording_settings
 from backend.models import BeatsOfInterestResult, BeatWindowResult, WindowBeat
 
 router = APIRouter(prefix="/beats", tags=["beats"])
@@ -71,7 +72,9 @@ def typical_rr_for(request: Request, path: str, df: pd.DataFrame) -> float | Non
     or the KDE bandwidth change the answer, so they are the cache key, which
     means no cache write elsewhere needs to know about this.
     """
-    bandwidth = request.app.state.arrhythmia_settings.kde_bandwidth
+    bandwidth = recording_settings.arrhythmia_settings_for(
+        request.app.state, path
+    ).kde_bandwidth
     ts = df["ts"].to_numpy(dtype=float)
     fingerprint = (len(ts), hash(ts.tobytes()), bandwidth)
     cache = request.app.state.typical_rr_cache
@@ -100,22 +103,76 @@ def get_beats_of_interest(path: str, request: Request) -> BeatsOfInterestResult:
             status="error", error="Beat detection has not been run for this file yet"
         )
 
+    review = _review_states(df)
+    display = _display_categories(df, review)
+    counts: dict[str, dict[str, int]] = {}
+    pairs = pd.DataFrame({"category": display, "review": review}).value_counts()
+    for (category, state), n in pairs.items():
+        counts.setdefault(str(category), {})[str(state)] = int(n)
+
     if "any_arrhythmia" not in df.columns:
         # Beat detection has run but arrhythmia detection hasn't — no flags
         # exist yet, which is an empty result, not an error.
         return BeatsOfInterestResult(
-            status="ok", ts=[], count=0, typical_rr=typical_rr_for(request, path, df)
+            status="ok",
+            ts=[],
+            count=0,
+            typical_rr=typical_rr_for(request, path, df),
+            counts=counts,
         )
 
-    is_flagged = df["any_arrhythmia"].fillna(False).astype(bool)
-    if "review_state" in df.columns:
-        is_flagged &= df["review_state"].ne("rejected")
-    flagged = df[is_flagged]
-    timestamps = sorted(float(ts) for ts in flagged["ts"])
+    is_flagged = df["any_arrhythmia"].fillna(False).astype(bool).to_numpy()
+    order = np.argsort(df["ts"].to_numpy(dtype=float)[is_flagged], kind="stable")
+    flagged_ts = df["ts"].to_numpy(dtype=float)[is_flagged][order]
+    flagged_review = review[is_flagged][order]
+    flagged_categories = display[is_flagged][order]
+    timestamps = [
+        float(ts) for ts, state in zip(flagged_ts, flagged_review) if state != "rejected"
+    ]
 
     return BeatsOfInterestResult(
         status="ok",
         ts=timestamps,
         count=len(timestamps),
         typical_rr=typical_rr_for(request, path, df),
+        flagged_ts=[float(ts) for ts in flagged_ts],
+        flagged_categories=[str(c) for c in flagged_categories],
+        flagged_review=[str(s) for s in flagged_review],
+        counts=counts,
     )
+
+
+REVIEW_STATES = ("unreviewed", "reviewed", "confirmed", "rejected")
+
+
+def _review_states(df: pd.DataFrame) -> np.ndarray:
+    """Each beat's review state; missing or unknown is unreviewed."""
+    if "review_state" not in df.columns:
+        return np.full(len(df), "unreviewed", dtype=object)
+    states = df["review_state"].to_numpy(dtype=object)
+    known = np.isin(states, REVIEW_STATES)
+    return np.where(known, states, "unreviewed").astype(object)
+
+
+def _display_categories(df: pd.DataFrame, review: np.ndarray) -> np.ndarray:
+    """The category each beat's marker shows, as the graph picks it
+    (frontend lib/categories.ts primaryDisplayCategory): not analysed yet,
+    normal, else the first flagged category in REASSIGNABLE_CATEGORIES order.
+    A beat reviewed as not an arrhythmia shows as normal."""
+    n = len(df)
+    if "any_arrhythmia" not in df.columns:
+        result = np.full(n, "unevaluated", dtype=object)
+    else:
+        flag = df["any_arrhythmia"]
+        result = np.where(flag.isna().to_numpy(), "unevaluated", "normal").astype(object)
+        flagged = flag.fillna(False).astype(bool).to_numpy()
+        chosen = np.zeros(n, dtype=bool)
+        for col in categories.REASSIGNABLE_CATEGORIES:
+            if col not in df.columns:
+                continue
+            hit = df[col].fillna(False).astype(bool).to_numpy() & flagged & ~chosen
+            result[hit] = col
+            chosen |= hit
+        result[flagged & ~chosen] = "other_arrhythmia"
+    result[review == "rejected"] = "normal"
+    return result

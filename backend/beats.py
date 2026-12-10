@@ -3,7 +3,7 @@ import time
 from fastapi import APIRouter, Request
 from physiology_analysis_tools.modules import heartbeat_detection
 
-from backend import beat_editing, db
+from backend import beat_editing, db, recording_settings
 from backend.locks import beat_epoch, path_lock
 from backend.models import Beat, BeatDetectionResult, BeatDetectRequest
 
@@ -24,13 +24,19 @@ def detect_beats(payload: BeatDetectRequest, request: Request) -> BeatDetectionR
 
     # perf_counter, not monotonic: monotonic ticks at ~15 ms on Windows, so a
     # fast detection could report exactly 0.
+    override = (
+        recording_settings.beat_settings_from(payload.settings)
+        if payload.settings is not None
+        else None
+    )
+    settings = override or request.app.state.beat_settings
     start = time.perf_counter()
     try:
         df = heartbeat_detection.beatcaller(
             cache_entry["df"],
             time_column=cache_entry["time_column"],
             voltage_column=payload.channel,
-            **request.app.state.beat_settings.__dict__,
+            **settings.__dict__,
         ).reset_index(drop=True)
     except Exception as e:
         return BeatDetectionResult(
@@ -113,6 +119,7 @@ def detect_beats(payload: BeatDetectRequest, request: Request) -> BeatDetectionR
         fresh = getattr(request.app.state, "fresh_beats", None)
         if fresh is not None:
             fresh.add(payload.path)
+        recording_settings.record_beat_run(request.app.state, payload.path, override)
 
     return _detection_result(df, elapsed_seconds, request, payload.path)
 

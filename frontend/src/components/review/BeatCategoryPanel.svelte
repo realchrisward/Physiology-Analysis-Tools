@@ -6,6 +6,8 @@
   import type { CategoryUpdateResult, WindowBeat } from '../../lib/api/types'
   import Icon from '../shared/Icon.svelte'
   import { formatDecimal, formatEditTime } from '../../lib/format'
+  import { formatTime } from '../../lib/timeFormat'
+  import { currentTimeStyle } from '../../lib/stores/graphPrefs.svelte'
   import { CATEGORY_COLOR_VAR } from '../../lib/categories'
 
   // The 6 reassignable categories, exactly per `backend/categories.py`'s
@@ -364,14 +366,117 @@
 </script>
 
 <div class="beat-category-panel" data-testid="beat-category-panel">
-  <p class="beat-summary" data-testid="selected-beat-summary">
-    Selected beat: t={formatDecimal(beat.ts)}s, HR {formatDecimal(beat.hr)}, RR {formatDecimal(beat.rr)}
-  </p>
+  <!-- What the beat is first, then the decision (the keys C, R and U act
+       on it from anywhere), where its review stands, and its categories. -->
+  <div class="beat-summary" data-testid="selected-beat-summary">
+    <span class="beat-summary-time">Beat at <strong>{formatTime(beat.ts, currentTimeStyle())}</strong></span>
+    <span class="beat-summary-stats">HR {formatDecimal(beat.hr)} bpm · RR {formatDecimal(beat.rr)} s</span>
+  </div>
   {#if beat.manual_added_at}
     <p class="manual-flag" data-testid="manual-beat-flag">
       <Icon name="plus" size={12} />
       Added manually · {formatEditTime(beat.manual_added_at)}
     </p>
+  {/if}
+
+  <div class="actions">
+    <div class="decision" role="group" aria-label="Decision">
+      <button
+        type="button"
+        class="btn decision-btn decision-btn--arrhythmia"
+        class:decision-btn--on={isChosen('confirm')}
+        aria-pressed={isChosen('confirm')}
+        data-testid="confirm-button"
+        disabled={submitting || (isChosen('confirm') && decisionLocked)}
+        onclick={() => decide('confirm')}
+        title={decisionTitle('confirm')}
+      >
+        Arrhythmia <kbd>C</kbd>
+      </button>
+      <button
+        type="button"
+        class="btn decision-btn decision-btn--not"
+        class:decision-btn--on={isChosen('reject')}
+        aria-pressed={isChosen('reject')}
+        data-testid="reject-button"
+        disabled={submitting || (isChosen('reject') && decisionLocked)}
+        onclick={() => decide('reject')}
+        title={decisionTitle('reject')}
+      >
+        Not arrhythmia <kbd>R</kbd>
+      </button>
+    </div>
+
+  </div>
+
+  <div class="uncertain-row">
+    <label class="uncertain-toggle" title={UNCERTAIN_TITLE} onpointerdown={() => (boxPointer = true)}>
+      <input
+        type="checkbox"
+        data-testid="uncertain-checkbox"
+        title={UNCERTAIN_TITLE}
+        checked={uncertain}
+        disabled={submitting}
+        onchange={handleUncertainChange}
+        onkeydown={() => (boxPointer = false)}
+      />
+      Uncertain / not sure <kbd>U</kbd>
+    </label>
+    {#if pendingUncertain}
+      <p class="uncertain-hint" data-testid="uncertain-pending-hint">
+        Now choose Arrhythmia or Not arrhythmia — the mark is saved with your decision.
+      </p>
+    {/if}
+  </div>
+
+  <div class="judged-status" data-testid="review-state-row">
+    <p
+      data-testid="review-state"
+      class="review-state"
+      class:review-state--confirmed={reviewState === 'confirmed' || isReassigned}
+      class:review-state--rejected={reviewState === 'rejected'}
+      class:review-state--open={!hasStatus && !isReassigned}
+    >
+      {#if reviewState === 'confirmed' || isReassigned}
+        Arrhythmia
+      {:else if reviewState === 'rejected'}
+        Not arrhythmia
+      {:else if reviewState}
+        Reviewed · no decision
+      {:else}
+        Not reviewed yet
+      {/if}
+      {#if hasStatus && savedUncertain}
+        <span data-testid="uncertain-state"> · uncertain</span>
+      {/if}
+    </p>
+    {#if reviewState}
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        data-testid="mark-unreviewed-button"
+        disabled={submitting || decisionLocked}
+        title={decisionLocked
+          ? 'Untick Unsure first: an unsure beat keeps its decision'
+          : 'Mark this beat as not reviewed yet (takes its decision off)'}
+        onclick={() => submit('unreview')}
+      >
+        Mark as unreviewed
+      </button>
+    {/if}
+  </div>
+
+  {#if errorMessage}
+    {#if isPersistRequiredError}
+      <div class="banner banner-error" data-testid="persist-required-error">
+        <p>{errorMessage}</p>
+        <button type="button" class="btn btn-sm" data-testid="retry-category-action-button" onclick={retry}>
+          Retry
+        </button>
+      </div>
+    {:else}
+      <p class="text-danger" data-testid="validation-error">{errorMessage}</p>
+    {/if}
   {/if}
 
   <div class="beat-categories" data-testid="beat-categories">
@@ -443,106 +548,6 @@
     {/if}
   </div>
 
-  <div class="judged-status" data-testid="review-state-row">
-    <p
-      data-testid="review-state"
-      class="review-state"
-      class:review-state--confirmed={reviewState === 'confirmed' || isReassigned}
-      class:review-state--rejected={reviewState === 'rejected'}
-      class:review-state--open={!hasStatus && !isReassigned}
-    >
-      {#if reviewState === 'confirmed' || isReassigned}
-        Arrhythmia
-      {:else if reviewState === 'rejected'}
-        Not arrhythmia
-      {:else if reviewState}
-        Reviewed · no decision
-      {:else}
-        Not reviewed yet
-      {/if}
-      {#if hasStatus && savedUncertain}
-        <span data-testid="uncertain-state"> · uncertain</span>
-      {/if}
-    </p>
-    {#if reviewState}
-      <button
-        type="button"
-        class="btn btn-sm btn-ghost"
-        data-testid="mark-unreviewed-button"
-        disabled={submitting || decisionLocked}
-        title={decisionLocked
-          ? 'Untick Unsure first: an unsure beat keeps its decision'
-          : 'Mark this beat as not reviewed yet (takes its decision off)'}
-        onclick={() => submit('unreview')}
-      >
-        Mark as unreviewed
-      </button>
-    {/if}
-  </div>
-
-  {#if errorMessage}
-    {#if isPersistRequiredError}
-      <div class="banner banner-error" data-testid="persist-required-error">
-        <p>{errorMessage}</p>
-        <button type="button" class="btn btn-sm" data-testid="retry-category-action-button" onclick={retry}>
-          Retry
-        </button>
-      </div>
-    {:else}
-      <p class="text-danger" data-testid="validation-error">{errorMessage}</p>
-    {/if}
-  {/if}
-
-  <div class="uncertain-row">
-    <label class="uncertain-toggle" title={UNCERTAIN_TITLE} onpointerdown={() => (boxPointer = true)}>
-      <input
-        type="checkbox"
-        data-testid="uncertain-checkbox"
-        title={UNCERTAIN_TITLE}
-        checked={uncertain}
-        disabled={submitting}
-        onchange={handleUncertainChange}
-        onkeydown={() => (boxPointer = false)}
-      />
-      Uncertain / not sure <kbd>U</kbd>
-    </label>
-    {#if pendingUncertain}
-      <p class="uncertain-hint" data-testid="uncertain-pending-hint">
-        Now choose Arrhythmia or Not arrhythmia — the mark is saved with your decision.
-      </p>
-    {/if}
-  </div>
-
-  <div class="actions">
-    <div class="decision" role="group" aria-label="Decision">
-      <button
-        type="button"
-        class="btn decision-btn decision-btn--arrhythmia"
-        class:decision-btn--on={isChosen('confirm')}
-        aria-pressed={isChosen('confirm')}
-        data-testid="confirm-button"
-        disabled={submitting || (isChosen('confirm') && decisionLocked)}
-        onclick={() => decide('confirm')}
-        title={decisionTitle('confirm')}
-      >
-        Arrhythmia <kbd>C</kbd>
-      </button>
-      <button
-        type="button"
-        class="btn decision-btn decision-btn--not"
-        class:decision-btn--on={isChosen('reject')}
-        aria-pressed={isChosen('reject')}
-        data-testid="reject-button"
-        disabled={submitting || (isChosen('reject') && decisionLocked)}
-        onclick={() => decide('reject')}
-        title={decisionTitle('reject')}
-      >
-        Not arrhythmia <kbd>R</kbd>
-      </button>
-    </div>
-
-  </div>
-
   <div class="danger-zone">
     {#if confirmingDelete}
       <span class="text-danger" data-testid="delete-beat-confirm-prompt">
@@ -589,8 +594,20 @@
   }
 
   .beat-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0;
     font-size: var(--font-size-sm);
-    font-weight: 500;
+  }
+
+  .beat-summary-time {
+    font-size: var(--font-size-md, 1rem);
+  }
+
+  .beat-summary-stats {
+    color: var(--color-text-muted, #5b6b7c);
+    font-variant-numeric: tabular-nums;
   }
 
   .manual-flag {

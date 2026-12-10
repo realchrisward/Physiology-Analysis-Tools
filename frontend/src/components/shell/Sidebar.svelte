@@ -451,6 +451,7 @@
       <ActiveFilterChips
         filter={sidebarFilter}
         defaultSort={DEFAULT_SORT}
+        sortKeys={SORT_KEYS}
         statusLabels={STATUS_LABELS}
         testid="sidebar-active-filters"
         compact

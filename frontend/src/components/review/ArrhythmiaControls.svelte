@@ -1,6 +1,7 @@
 <script lang="ts">
   import { detectArrhythmias, type ArrhythmiaMethod } from '../../lib/api/arrhythmia'
   import Icon from '../shared/Icon.svelte'
+  import { arrhythmiaOverride } from '../../lib/stores/recordingSettings.svelte'
 
   let {
     path,
@@ -8,6 +9,7 @@
     onComplete,
     disabled = false,
     done = [],
+    showLabel = true,
   }: {
     path: string
     channel: string
@@ -25,6 +27,8 @@
     // run counts too. A done method's button turns green with a check but
     // stays clickable, so it can be run again (e.g. after changing settings).
     done?: ArrhythmiaMethod[]
+    // The review's Graph & data panel has its own heading for this.
+    showLabel?: boolean
   } = $props()
 
   const METHODS: { id: ArrhythmiaMethod; label: string }[] = [
@@ -62,7 +66,8 @@
     runningMethod = method
     error = null
     try {
-      const result = await detectArrhythmias(path, requestedChannel, method)
+      // The recording's own settings, when it has any (Graph & data panel).
+      const result = await detectArrhythmias(path, requestedChannel, method, arrhythmiaOverride(path))
       if (requestedChannel !== channel) return // superseded by a channel switch while this run was in flight
 
       if (result.status === 'ok' && !result.error) {
@@ -81,7 +86,7 @@
 </script>
 
 <div class="arrhythmia-controls" data-testid="arrhythmia-controls">
-  <span class="arrhythmia-label text-muted">Arrhythmia detection</span>
+  {#if showLabel}<span class="arrhythmia-label text-muted">Arrhythmia detection</span>{/if}
   <!-- The method buttons always share one row under the heading. -->
   <div class="arrhythmia-buttons">
     {#each METHODS as method (method.id)}
@@ -136,24 +141,12 @@
 
   .arrhythmia-buttons {
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     gap: var(--space-2);
   }
 
   .arrhythmia-buttons .btn {
     white-space: nowrap;
-  }
-
-  /* When the review toolbar (a named size container in ReviewWorkspace) gets
-     narrower but still fits one row, the buttons stack into one column of
-     equal width. Below that the toolbar becomes a grid with room for them
-     side by side again. */
-  @container review-toolbar (min-width: 1001px) and (max-width: 1320px) {
-    .arrhythmia-buttons {
-      flex-direction: column;
-      align-items: stretch;
-      gap: var(--space-1);
-    }
   }
 
   /* Done state: green border/text/tint plus the check icon (the icon is what

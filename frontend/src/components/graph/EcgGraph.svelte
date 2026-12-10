@@ -1,7 +1,91 @@
 <script module lang="ts">
   import type UplotNS from 'uplot'
   import type { WindowBeat } from '../../lib/api/types'
-  import { MARKER_BUCKETS, primaryDisplayCategory } from '../../lib/categories'
+  import {
+    MARKER_BUCKETS,
+    primaryDisplayCategory,
+    reviewLevelOf,
+    reviewStatusOf,
+    type DisplayCategory,
+    type ReviewStatus,
+  } from '../../lib/categories'
+
+  // A flagged beat as the beats-of-interest list gives it: what Previous /
+  // Next step through and the overview strip shows.
+  export interface FlaggedBeat {
+    ts: number
+    category: DisplayCategory
+    status: ReviewStatus
+  }
+
+  // Beats of the whole recording by marker category, then review status.
+  export type BeatCounts = Partial<Record<DisplayCategory, Partial<Record<ReviewStatus, number>>>>
+
+  // One legend row's filter: everything, only some entries, or everything
+  // except one.
+  export type RowFilter<K> = { mode: 'all' } | { mode: 'only'; keys: K[] } | { mode: 'except'; key: K }
+
+  /** The entries of `all` a row filter hides. */
+  export function hiddenBy<K>(filter: RowFilter<K>, all: readonly K[]): Set<K> {
+    if (filter.mode === 'all') return new Set()
+    if (filter.mode === 'except') return new Set([filter.key])
+    return new Set(all.filter((key) => !filter.keys.includes(key)))
+  }
+
+  /**
+   * The filter after a click on `key`. A click shows only that entry; a
+   * second click shows everything except it; a third shows everything again.
+   * A click on another entry moves the filter there. `additive` (Ctrl or Cmd
+   * held) adds the entry to, or takes it out of, the entries shown.
+   */
+  export function nextRowFilter<K>(filter: RowFilter<K>, key: K, additive: boolean): RowFilter<K> {
+    if (additive) {
+      if (filter.mode !== 'only') return { mode: 'only', keys: [key] }
+      const keys = filter.keys.includes(key) ? filter.keys.filter((k) => k !== key) : [...filter.keys, key]
+      return keys.length === 0 ? { mode: 'all' } : { mode: 'only', keys }
+    }
+    if (filter.mode === 'only' && filter.keys.length === 1 && filter.keys[0] === key) return { mode: 'except', key }
+    if (filter.mode === 'except' && filter.key === key) return { mode: 'all' }
+    return { mode: 'only', keys: [key] }
+  }
+
+  // Index of the first value in the ascending `values` that is >= `x`.
+  export function lowerBound(values: readonly number[], x: number): number {
+    let lo = 0
+    let hi = values.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (values[mid] < x) lo = mid + 1
+      else hi = mid
+    }
+    return lo
+  }
+
+  // Two beat timestamps this close are the same beat.
+  const SAME_BEAT_SECONDS = 1e-9
+
+  /** The first of the ascending `targets` after `ts` (wrapping), or the first. */
+  export function nextTarget(targets: readonly number[], ts: number | null): number | undefined {
+    if (targets.length === 0) return undefined
+    if (ts === null) return targets[0]
+    const i = lowerBound(targets, ts + SAME_BEAT_SECONDS)
+    return targets[i < targets.length ? i : 0]
+  }
+
+  /** The last of the ascending `targets` before `ts` (wrapping), or the last. */
+  export function prevTarget(targets: readonly number[], ts: number | null): number | undefined {
+    if (targets.length === 0) return undefined
+    if (ts === null) return targets[targets.length - 1]
+    const i = lowerBound(targets, ts - SAME_BEAT_SECONDS) - 1
+    return targets[i >= 0 ? i : targets.length - 1]
+  }
+
+  /** Position of `ts` in the ascending `targets`, or -1. */
+  export function indexOfTs(targets: readonly number[], ts: number | null): number {
+    if (ts === null) return -1
+    const i = lowerBound(targets, ts - SAME_BEAT_SECONDS)
+    return i < targets.length && Math.abs(targets[i] - ts) <= SAME_BEAT_SECONDS ? i : -1
+  }
 
   // Beat markers sit on their own fixed-height lane near the top of the plot
   // (a 0..1 scale, see MARKER_LANE_SCALE) instead of riding on the trace, so
@@ -120,11 +204,12 @@
     selectedY: (number | null)[]
     // Every rejected beat's r_amplitude at its own x, null elsewhere — a
     // dedicated overlay series (see `rejectedOverlaySeries`) drawn on top of
-    // the 'normal' category marker a rejected beat already renders as, so
-    // "rejected" stays visually distinct from "never flagged" even though
-    // both are the same green circle underneath.
+    // the solid 'normal' marker a rejected beat renders as: the slash says a
+    // flag was overruled, on a beat that is Normal like any other.
     rejectedY: (number | null)[]
   }
+
+  const NO_HIDDEN_STATUSES: ReadonlySet<ReviewStatus> = new Set()
 
   /**
    * Merges the channel waveform (x/y, already resolution-limited by
@@ -139,9 +224,10 @@
    * don't fragment its line into visible gaps.
    *
    * Each beat is bucketed into exactly one of `MARKER_BUCKETS` (its
-   * `primaryDisplayCategory` crossed with whether it's been reviewed), so it
+   * `primaryDisplayCategory` crossed with how far its review has got), so it
    * renders as its own uPlot points-only series with a distinct
-   * color/shape/fill — see `categoryMarkerSeries`. This function is the
+   * color/shape/fill — see `categoryMarkerSeries`. Beats whose review status
+   * is in `hiddenStatuses` are left out altogether. This function is the
    * exact "series/point data passed to uPlot" the marker tests assert
    * against, exported here so those tests can verify the merge/
    * categorization logic directly rather than reaching into a live uPlot
@@ -152,17 +238,17 @@
     channelY: number[],
     beats: WindowBeat[],
     selectedTs?: number | null,
-    hideRejected: boolean = false,
+    hiddenStatuses: ReadonlySet<ReviewStatus> = NO_HIDDEN_STATUSES,
   ): BeatSeriesData {
     const channelYByX = new Map<number, number>()
     channelX.forEach((x, i) => channelYByX.set(x, channelY[i]))
 
-    // Hiding rejected beats has to happen HERE rather than by toggling a
-    // series' visibility: a rejected beat renders in the same 'normal'
-    // marker bucket as a beat that was never flagged, so the two are only
-    // separable in the data, not at the series level.
-    if (hideRejected) {
-      beats = beats.filter((beat) => beat.review_state !== 'rejected')
+    // Hiding by review status has to happen HERE rather than by toggling a
+    // series' visibility: the marker buckets follow the fill, and the solid
+    // (decided) buckets hold Arrhythmia and Not arrhythmia beats alike — a
+    // Not arrhythmia beat shares the solid 'normal' bucket.
+    if (hiddenStatuses.size > 0) {
+      beats = beats.filter((beat) => !hiddenStatuses.has(reviewStatusOf(beat)))
     }
 
     const beatByTs = new Map<number, WindowBeat>()
@@ -182,10 +268,11 @@
       channelYOut.push(channelYByX.has(x) ? (channelYByX.get(x) ?? null) : null)
 
       const beat = beatByTs.get(x)
+      const status = beat ? reviewStatusOf(beat) : null
       // A rejected beat keeps the detector's flags, but it is not an
-      // arrhythmia: it shows as normal (with the rejected strike).
-      const category = beat ? (beat.review_state === 'rejected' ? 'normal' : primaryDisplayCategory(beat)) : null
-      const reviewed = beat ? beat.review_state !== 'unreviewed' : false
+      // arrhythmia: it shows as normal (with the Not arrhythmia slash).
+      const category = beat ? (status === 'rejected' ? 'normal' : primaryDisplayCategory(beat)) : null
+      const level = status ? reviewLevelOf(status) : null
 
       // Every marker shares one fixed lane height. The old approach put each
       // marker on the trace itself, which meant `r_amplitude` (measured on
@@ -195,12 +282,12 @@
       const markerHeight = beat ? MARKER_LANE_Y : null
 
       for (const bucket of MARKER_BUCKETS) {
-        const matches = beat !== undefined && category === bucket.category && reviewed === bucket.reviewed
+        const matches = beat !== undefined && category === bucket.category && level === bucket.level
         markerY[bucket.key].push(matches ? markerHeight : null)
       }
 
       selectedY.push(beat && selectedTs != null && beat.ts === selectedTs ? markerHeight : null)
-      rejectedY.push(beat && beat.review_state === 'rejected' ? markerHeight : null)
+      rejectedY.push(status === 'rejected' ? markerHeight : null)
     }
 
     return { xs, channelY: channelYOut, markerY, selectedY, rejectedY }
@@ -226,12 +313,13 @@
   import { getReportBeat, getReportWindow } from '../../lib/api/reports'
   import { addBadData, addBeat, deleteBadData, snapBeat, updateBadData } from '../../lib/api/persistence'
   import { themeState } from '../../lib/stores/theme.svelte'
-  import { graphPrefs } from '../../lib/stores/graphPrefs.svelte'
+  import { graphPrefs, graphRecording } from '../../lib/stores/graphPrefs.svelte'
+  import { graphView } from '../../lib/stores/graphView.svelte'
+  import { TIME_AXIS_INCREMENTS, formatAxisTime, formatTime, resolveTimeStyle, type TimeStyle } from '../../lib/timeFormat'
   import type { FlaggedTime } from '../../lib/stores/flagProjects.svelte'
-  import { FLAG_KIND_COLOR_VAR, FLAG_KIND_LABEL, FLAG_KIND_SOFT_VAR, FLAG_KIND_TITLE, formatFlagTime, formatPrediction } from '../../lib/flags'
+  import { FLAG_KIND_COLOR_VAR, FLAG_KIND_LABEL, FLAG_KIND_SOFT_VAR, FLAG_KIND_TITLE, formatPrediction } from '../../lib/flags'
   import { shouldIgnoreShortcut } from '../../lib/shortcuts'
   import Icon from '../shared/Icon.svelte'
-  import MenuButton, { type MenuItem } from '../shared/MenuButton.svelte'
   import type { BadDataMark, FlagKind, ReportBeat, ReportFilter, ReportLabel } from '../../lib/api/types'
   import {
     REPORT_AGREEMENT_TEXT,
@@ -271,8 +359,9 @@
     DISPLAY_CATEGORIES,
     DISPLAY_CATEGORY_LABELS,
     DISPLAY_CATEGORY_SHAPE,
-    type DisplayCategory,
+    REVIEW_STATUSES,
     type MarkerShape,
+    type ReviewLevel,
   } from '../../lib/categories'
 
   let {
@@ -283,6 +372,8 @@
     initialBadDataMarks,
     selectedBeatTs = null,
     beatsOfInterest = [],
+    flaggedBeats,
+    beatCounts,
     typicalRr = null,
     focusOverlay,
     onFocusModeChange,
@@ -335,6 +426,14 @@
     // arrhythmia detection usually resolves AFTER this component mounts, and
     // a review action can change which beats are flagged at any time.
     beatsOfInterest?: number[]
+    // Every flagged beat (Not arrhythmia ones included) with its marker
+    // category and review status, from the same response. Previous / Next
+    // step through those the legend's filters leave shown. Left out, they
+    // step through `beatsOfInterest`.
+    flaggedBeats?: FlaggedBeat[]
+    // Beats of the whole recording by category and review status, for the
+    // legend's counts. Left out, the legend shows no counts.
+    beatCounts?: BeatCounts
     // The recording's typical RR interval in seconds (from the same response
     // as `beatsOfInterest`), used to size the view a jump lands on. Null
     // until known, which falls back to a fixed width.
@@ -537,7 +636,7 @@
     other_arrhythmia: '#0d9488',
   }
 
-  // "Not yet evaluated" beats stay a dimmed treatment (as before this
+  // "Not analysed yet" beats stay a dimmed treatment (as before this
   // category system existed); "normal" reuses the app's existing success
   // token rather than adding a 7th arrhythmia-style token for a
   // non-arrhythmia state; every real arrhythmia category resolves its own
@@ -558,6 +657,14 @@
     return cssVar(legendColorVarName(cat), CATEGORY_FALLBACK_COLOR[cat])
   }
 
+  // The light fill of a beat looked at without a decision: the type's own
+  // color, mostly see-through, so it sits between hollow (unreviewed) and
+  // solid (decided).
+  function displayCategoryTint(cat: DisplayCategory): string {
+    const base = cssVar(legendColorVarName(cat), CATEGORY_FALLBACK_COLOR[cat])
+    return hexToRgba(base, cat === 'unevaluated' ? 0.2 : 0.3)
+  }
+
   // Draws one marker shape centered at (cx, cy) with "radius" r into an
   // existing Path2D — shape is the colorblind/black-&-white-theme-safe way
   // two categories stay distinguishable even when their colors alone
@@ -568,6 +675,13 @@
         path.moveTo(cx + r, cy)
         path.arc(cx, cy, r, 0, 2 * Math.PI)
         break
+      case 'bar': {
+        // Wide and flat, unlike every other shape.
+        const w = r * 1.25
+        const h = r * 0.6
+        path.rect(cx - w, cy - h, w * 2, h * 2)
+        break
+      }
       case 'square': {
         const s = r * 1.6
         path.rect(cx - s / 2, cy - s / 2, s, s)
@@ -655,24 +769,24 @@
     }
   }
 
-  // One uPlot series per (category, reviewed) bucket — see MARKER_BUCKETS.
-  // Reviewed beats render larger, filled, and with a heavier outline than
-  // unreviewed ones (which are smaller and hollow), on top of the
-  // category's own distinct color+shape — the "already-annotated vs not"
-  // distinction requested alongside category coloring.
-  function categoryMarkerSeries(category: DisplayCategory, reviewed: boolean): uPlot.Series {
+  // One uPlot series per (category, review level) bucket — see
+  // MARKER_BUCKETS. Shape and color say what the beat is; the fill says how
+  // far its review has got: small and hollow while unreviewed, larger and
+  // lightly filled once looked at, solid once decided.
+  function categoryMarkerSeries(category: DisplayCategory, level: ReviewLevel): uPlot.Series {
     const shape = DISPLAY_CATEGORY_SHAPE[category]
+    const unreviewed = level === 'unreviewed'
     const colorFn = () => displayCategoryColor(category)
-    const size = reviewed ? 9 : 6
+    const size = unreviewed ? 6 : 9
     return {
       scale: MARKER_LANE_SCALE,
       points: {
         show: true,
         size,
-        width: reviewed ? 2 : 1.25,
+        width: unreviewed ? 1.25 : 2,
         stroke: colorFn,
-        fill: colorFn,
-        paths: makeShapePathsFn(shape, size, reviewed),
+        fill: level === 'reviewed' ? () => displayCategoryTint(category) : colorFn,
+        paths: makeShapePathsFn(shape, size, !unreviewed),
       },
     }
   }
@@ -695,15 +809,12 @@
   }
 
   // A rejected beat genuinely wasn't an arrhythmia (its detector flags are
-  // kept only for the report), so it buckets as 'normal' just like a beat that
-  // was never flagged in the first place — but that collapses "a human
-  // reviewed and dismissed this" into the same marker as "this was never
-  // suspicious." This overlay draws a small diagonal strike on top of any
-  // rejected beat's own marker so the two stay distinguishable at a glance,
-  // without needing a whole new category/color for what is still,
-  // correctly, "not an arrhythmia."
+  // kept only for the report), so it is a Normal beat, solid because it is
+  // decided. This overlay draws a diagonal slash on it: the legend's
+  // "Not arrhythmia" review entry, meaning a flag was overruled here. It is
+  // a review mark on a Normal beat, not a beat type of its own.
   function rejectedOverlaySeries(): uPlot.Series {
-    const size = 9 // matches the reviewed-marker size so the strike spans it
+    const size = 9 // matches the reviewed-marker size so the slash spans it
     return {
       scale: MARKER_LANE_SCALE,
       points: {
@@ -890,28 +1001,44 @@
   // height for a closer look at dense waveforms. See the `$effect` below
   // that applies it to the live chart.
 
-  // Legend/filter state — see the legend template below and
-  // `applyFilters`. Categories in this set are hidden (`chart.setSeries`);
-  // empty means "show every category". `reviewFilter` narrows further by
-  // reviewed/unreviewed, independent of which categories are shown.
-  let hiddenCategories: Set<DisplayCategory> = $state(new Set())
-  let reviewFilter: 'all' | 'reviewed' | 'unreviewed' = $state('all')
-  // Hides beats the technician explicitly rejected, so a long review pass
-  // isn't cluttered by decisions already made. Unlike the category/review
-  // filters (pure series-visibility toggles), this one has to re-merge the
-  // data: a rejected beat shares the 'normal' marker bucket with beats that
-  // were never flagged, so it can't be hidden by `chart.setSeries` alone.
-  let hideRejected: boolean = $state(false)
+  // Legend filters, one per row (see `nextRowFilter`). Beat types hidden by
+  // the type row are hidden per series (`applyFilters`); review statuses
+  // hidden by the review row are left out of the data (buildBeatAlignedData),
+  // since the solid buckets hold Arrhythmia and Not arrhythmia beats alike.
+  // Previous / Next and the overview strip follow both.
+  let typeFilter: RowFilter<DisplayCategory> = $state.raw({ mode: 'all' })
+  let statusFilter: RowFilter<ReviewStatus> = $state.raw({ mode: 'all' })
+  let hiddenCategories: Set<DisplayCategory> = $derived(hiddenBy(typeFilter, DISPLAY_CATEGORIES))
+  let hiddenStatuses: Set<ReviewStatus> = $derived(hiddenBy(statusFilter, REVIEW_STATUSES))
+  let filtersActive: boolean = $derived(typeFilter.mode !== 'all' || statusFilter.mode !== 'all')
   // Shows the highpass-filtered trace (the signal beat detection actually
-  // runs against) instead of the raw voltage — the old PySide6 app's
-  // "plot filtered" checkbox.
-  let showFiltered: boolean = $state(false)
+  // runs against) instead of the raw voltage. Chosen in the Graph & data
+  // panel.
+  let showFiltered: boolean = $derived(graphView.showFiltered)
 
-  // Position within `beatsOfInterest`, or -1 before the technician has
-  // jumped anywhere. Tracked here rather than derived from `selectedBeatTs`
-  // so that clicking a beat directly on the graph doesn't scramble the
-  // navigation's place in the list.
-  let beatOfInterestIndex: number = $state(-1)
+  // ---- Stepping through flagged beats --------------------------------------
+  // The beats Previous / Next visit: the flagged beats the legend's filters
+  // leave shown. With no review status filter, beats decided Not arrhythmia
+  // are passed over (reviewing a beat away takes it out of the walk); with
+  // one, the filter decides, so "Not arrhythmia" walks exactly those beats.
+  let navBeats: { ts: number; category: DisplayCategory | null; status: ReviewStatus | null }[] = $derived(
+    flaggedBeats ?? beatsOfInterest.map((ts) => ({ ts, category: null, status: null })),
+  )
+  let navTargets: number[] = $derived.by(() => {
+    const statusFiltered = statusFilter.mode !== 'all'
+    const targets: number[] = []
+    for (const beat of navBeats) {
+      if (beat.category !== null && hiddenCategories.has(beat.category)) continue
+      if (beat.status !== null && (statusFiltered ? hiddenStatuses.has(beat.status) : beat.status === 'rejected')) continue
+      targets.push(beat.ts)
+    }
+    return targets
+  })
+  // Where the walk stands: the beat it last moved to, or the beat selected
+  // since. Steps go by time from here, so a beat that leaves the list (decided
+  // Not arrhythmia, or filtered out) never makes Next skip the one after it.
+  let navTs: number | null = $state(null)
+  let navIndex: number = $derived(indexOfTs(navTargets, navTs))
   // The flag (`ts`) the graph was last focused on — by the "Model flags"
   // navigation, or by a `focusRequest` — or null before any. Kept as a `ts`
   // rather than an index into `flaggedTimes` so it stays right if that list
@@ -1074,7 +1201,7 @@
   // None of these need to drive a re-render themselves — they're read from
   // event handlers and effects, not the template.
   let chart: uPlot | undefined
-  let fullExtent: { start: number; end: number } | undefined
+  let fullExtent: { start: number; end: number } | undefined = $state.raw()
   let debounceTimer: ReturnType<typeof setTimeout> | undefined
   // Drives the bottom X-range slider: kept in sync with `chart.scales.x` by
   // a `setScale` hook (see `panZoomPlugin`) so it reflects every way the
@@ -1311,7 +1438,7 @@
     return {
       channel: channelData,
       beats,
-      merged: buildBeatAlignedData(channelData.x, channelData.y, beats, selectedBeatTs, hideRejected),
+      merged: buildBeatAlignedData(channelData.x, channelData.y, beats, selectedBeatTs, hiddenStatuses),
     }
   }
 
@@ -1388,7 +1515,7 @@
 
     lastBeats = beats
     lastBeatsRange = { start: min, end: max }
-    const merged = buildBeatAlignedData(lastChannelWindow.x, lastChannelWindow.y, beats, selectedBeatTs, hideRejected)
+    const merged = buildBeatAlignedData(lastChannelWindow.x, lastChannelWindow.y, beats, selectedBeatTs, hiddenStatuses)
     chart.setData(toChartData(merged), false)
     applyFilters()
     // Detection may only just have produced the beats the open flag waits on.
@@ -1407,47 +1534,33 @@
     // See `channelFetchInFlight`: the pending refetch re-reads the current
     // selection when it merges, so it will paint this anyway.
     if (channelFetchInFlight > 0) return
-    const merged = buildBeatAlignedData(lastChannelWindow.x, lastChannelWindow.y, lastBeats, selectedBeatTs, hideRejected)
+    const merged = buildBeatAlignedData(lastChannelWindow.x, lastChannelWindow.y, lastBeats, selectedBeatTs, hiddenStatuses)
     chart.setData(toChartData(merged), false)
     applyFilters()
   }
 
-  // Shows/hides marker series per the legend's category toggles and the
-  // reviewed/unreviewed filter — `chart.setSeries` alone, no data
-  // re-merge/re-fetch needed; the underlying data for a hidden category is
-  // still there, just not drawn.
+  // Shows/hides marker series per the legend's beat type toggles —
+  // `chart.setSeries` alone, no data re-merge/re-fetch needed; the
+  // underlying data for a hidden type is still there, just not drawn. (The
+  // review status filter works on the data instead: see `hiddenStatuses`.)
   function applyFilters() {
     if (!chart) return
 
-    function bucketVisible(category: DisplayCategory, reviewed: boolean): boolean {
-      const categoryVisible = !hiddenCategories.has(category)
-      const reviewVisible =
-        reviewFilter === 'all' || (reviewFilter === 'reviewed' ? reviewed : !reviewed)
-      return categoryVisible && reviewVisible
-    }
-
     MARKER_BUCKETS.forEach((bucket, i) => {
       const seriesIdx = i + 2 // series[0]=x, series[1]=waveform, then MARKER_BUCKETS in order
-      chart!.setSeries(seriesIdx, { show: bucketVisible(bucket.category, bucket.reviewed) })
+      chart!.setSeries(seriesIdx, { show: !hiddenCategories.has(bucket.category) })
     })
 
-    // The rejected-beat strike is an overlay ON the 'normal' reviewed
-    // marker, so it has to follow that marker's visibility. Left unfiltered
-    // it painted strikes over markers that were no longer drawn — floating
-    // marks with nothing underneath them.
+    // The Not arrhythmia slash is an overlay ON the solid 'normal' marker,
+    // so it has to follow that type's visibility. Left unfiltered it painted
+    // slashes over markers that were no longer drawn — floating marks with
+    // nothing underneath them.
     const rejectedSeriesIdx = MARKER_BUCKETS.length + 3
-    chart.setSeries(rejectedSeriesIdx, { show: bucketVisible('normal', true) })
+    chart.setSeries(rejectedSeriesIdx, { show: !hiddenCategories.has('normal') })
   }
 
-  function toggleCategoryFilter(cat: DisplayCategory): void {
-    const next = new Set(hiddenCategories)
-    if (next.has(cat)) next.delete(cat)
-    else next.add(cat)
-    hiddenCategories = next
-  }
-
-  function setReviewFilter(value: 'all' | 'reviewed' | 'unreviewed'): void {
-    reviewFilter = value
+  function clickTypeChip(cat: DisplayCategory, event: MouseEvent): void {
+    typeFilter = nextRowFilter(typeFilter, cat, event.ctrlKey || event.metaKey)
   }
 
   // True once the visible [min, max] range has moved close enough to (or
@@ -1641,7 +1754,7 @@
       const updated = result.mark
       badDataMarks = badDataMarks.map((m) => (m.id === updated.id ? updated : m))
       chart?.redraw()
-      showBadDataToast(`Bad-data range now ${updated.start.toFixed(2)}–${updated.stop.toFixed(2)}s`)
+      showBadDataToast(`Bad-data range now ${formatTime(updated.start, timeStyle, 2)} to ${formatTime(updated.stop, timeStyle, 2)}`)
     } else {
       error = result.error ?? 'Failed to update bad data mark'
     }
@@ -1776,7 +1889,7 @@
       pendingBeat = null
       noteManualSelection()
       showBadDataToast(
-        `Beat added at ${added.ts.toFixed(3)}s — re-run arrhythmia detection to include it in the flags`,
+        `Beat added at ${formatTime(added.ts, timeStyle, 3)} — re-run arrhythmia detection to include it in the flags`,
       )
       // Our beats changed: the report's matching against them has to follow.
       onBeatAdded?.(added.ts)
@@ -2391,28 +2504,181 @@
     return refetch(view.min, view.max)
   }
 
-  // Bottom X-range slider: same live-feedback-then-settle shape as
-  // `handleDragStart`'s mouse pan (immediate `setScale` + `maybeBufferAhead`
-  // on every move, a real fetch only once the gesture ends), so dragging the
-  // slider feels the same as dragging the trace itself and a fast drag
-  // doesn't spam the backend. The slider's value is the window's CENTER
-  // (not its start) and its own width is held fixed at the current zoom
-  // level — see the `min`/`max`/`value` bindings in the template, which
-  // derive from `fullExtent` and `sliderHalfWidth`.
-  function handleXSliderInput(e: Event) {
+  // ---- Overview strip ---------------------------------------------------------
+  // The whole recording under the graph: a tick for each flagged beat the
+  // legend shows (colored by where its review stands), the bad-data marks,
+  // and a box for the part on screen. Dragging the box, or clicking beside
+  // it, moves the view; same live-feedback-then-settle shape as a pan on the
+  // trace (`setScale` + `maybeBufferAhead` on every move, a real fetch only
+  // once the gesture ends), so a fast drag doesn't flood the backend.
+  const OVERVIEW_HEIGHT_PX = 26
+  let overviewEl: HTMLDivElement | undefined = $state()
+  let overviewCanvas: HTMLCanvasElement | undefined = $state()
+  let overviewWidth: number = $state(0)
+  let overviewDragging: boolean = $state(false)
+  // Ends a drag of the view box; `settle` false when the graph is going away.
+  let endOverviewDrag: ((settle: boolean) => void) | undefined
+
+  // The flagged beats the overview draws: those the legend shows.
+  let overviewBeats: { ts: number; status: ReviewStatus }[] = $derived(
+    navBeats
+      .filter(
+        (beat) =>
+          !(beat.category !== null && hiddenCategories.has(beat.category)) &&
+          !(beat.status !== null && hiddenStatuses.has(beat.status)),
+      )
+      .map((beat) => ({ ts: beat.ts, status: beat.status ?? 'unreviewed' })),
+  )
+
+  function moveViewTo(center: number) {
     if (!chart) return
-    const center = Number((e.currentTarget as HTMLInputElement).value)
     viewChanged = true
     expirePendingReportSelect()
     const view = setXView(chart, center - sliderHalfWidth, center + sliderHalfWidth)
     maybeBufferAhead(view.min, view.max)
   }
 
-  function handleXSliderChange() {
+  function settleView() {
     if (!chart) return
     const { min, max } = chart.scales.x
     if (min != null && max != null) scheduleRefetch(min, max)
   }
+
+  function handleOverviewPointerDown(event: PointerEvent) {
+    if (event.button !== 0 || !chart || !fullExtent || !overviewEl) return
+    const target = event.target as Element | null
+    // A bad-data mark is a button of its own (it opens the mark's editor).
+    if (target?.closest('.bad-data-mark')) return
+    const rect = overviewEl.getBoundingClientRect()
+    const span = fullExtent.end - fullExtent.start
+    if (rect.width <= 0 || span <= 0) return
+    event.preventDefault()
+    endOverviewDrag?.(false)
+    let center = sliderCenter
+    if (!target?.closest('.overview-viewport')) {
+      // Beside the box: the view centres on that point, and the drag carries on from there.
+      center = fullExtent.start + ((event.clientX - rect.left) / rect.width) * span
+      moveViewTo(center)
+    }
+    const startX = event.clientX
+    const startCenter = center
+    const el = overviewEl
+    const pointerId = event.pointerId
+    try {
+      el.setPointerCapture?.(pointerId)
+    } catch {
+      // The pointer is already gone; the move/up listeners still clean up.
+    }
+    overviewDragging = true
+    const move = (e: PointerEvent) => {
+      moveViewTo(startCenter + ((e.clientX - startX) / rect.width) * span)
+    }
+    const end = (settle: boolean) => {
+      el.removeEventListener('pointermove', move)
+      el.removeEventListener('pointerup', up)
+      el.removeEventListener('pointercancel', up)
+      try {
+        if (el.hasPointerCapture?.(pointerId)) el.releasePointerCapture(pointerId)
+      } catch {
+        // Already released.
+      }
+      endOverviewDrag = undefined
+      overviewDragging = false
+      if (settle) settleView()
+    }
+    const up = () => end(true)
+    el.addEventListener('pointermove', move)
+    el.addEventListener('pointerup', up)
+    el.addEventListener('pointercancel', up)
+    endOverviewDrag = end
+  }
+
+  // The view box is a slider for the keyboard too. Its keys are its own:
+  // the arrows move the view here, not to the next flagged beat.
+  function handleViewportKeydown(event: KeyboardEvent) {
+    if (!chart || !fullExtent) return
+    const step = sliderHalfWidth * 2 * 0.1
+    switch (event.key) {
+      case 'ArrowLeft':
+      case 'ArrowDown':
+        moveViewTo(sliderCenter - step)
+        settleView()
+        break
+      case 'ArrowRight':
+      case 'ArrowUp':
+        moveViewTo(sliderCenter + step)
+        settleView()
+        break
+      case 'PageUp':
+        handlePrevWindow()
+        break
+      case 'PageDown':
+        handleNextWindow()
+        break
+      case 'Home':
+        handleJumpToStart()
+        break
+      case 'End':
+        handleJumpToEnd()
+        break
+      default:
+        return
+    }
+    event.preventDefault()
+    event.stopPropagation()
+  }
+
+  // Review progress colors: still to do, looked at, decided.
+  function overviewColor(status: ReviewStatus): string {
+    if (status === 'unreviewed') return cssVar('--color-warning', '#d97706')
+    if (status === 'reviewed') return cssVar('--color-accent', '#2563eb')
+    return cssVar('--color-success', '#15803d')
+  }
+
+  function drawOverview(
+    canvas: HTMLCanvasElement,
+    width: number,
+    extent: { start: number; end: number },
+    beats: { ts: number; status: ReviewStatus }[],
+  ) {
+    const ratio = typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1
+    const pixelWidth = Math.max(1, Math.round(width * ratio))
+    const pixelHeight = Math.round(OVERVIEW_HEIGHT_PX * ratio)
+    if (canvas.width !== pixelWidth) canvas.width = pixelWidth
+    if (canvas.height !== pixelHeight) canvas.height = pixelHeight
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.clearRect(0, 0, pixelWidth, pixelHeight)
+    const span = extent.end - extent.start
+    if (span <= 0) return
+    const tickWidth = Math.max(1, Math.round(ratio))
+    const top = Math.round(4 * ratio)
+    const height = pixelHeight - 2 * top
+    // Decided first and still-to-do last, so what is left to review is never
+    // hidden under what is done.
+    for (const level of ['decided', 'reviewed', 'unreviewed'] as const) {
+      const status: ReviewStatus = level === 'decided' ? 'confirmed' : level
+      ctx.fillStyle = overviewColor(status)
+      ctx.beginPath()
+      for (const beat of beats) {
+        const beatLevel = beat.status === 'confirmed' || beat.status === 'rejected' ? 'decided' : beat.status
+        if (beatLevel !== level) continue
+        const x = Math.round(((beat.ts - extent.start) / span) * (pixelWidth - tickWidth))
+        ctx.rect(x, top, tickWidth, height)
+      }
+      ctx.fill()
+    }
+  }
+
+  $effect(() => {
+    const canvas = overviewCanvas
+    const width = overviewWidth
+    const extent = fullExtent
+    const beats = overviewBeats
+    themeState.mode
+    if (!canvas || !extent || width <= 0) return
+    untrack(() => drawOverview(canvas, width, extent, beats))
+  })
 
   // Brings `ts` into view with the beats BEFORE it (see `focusRange`),
   // keeping the current zoom level if the technician has already zoomed in
@@ -2461,8 +2727,11 @@
   // Jumping to a beat of interest also SELECTS it, so the detail panel shows
   // that beat's categories and the confirm/reject controls act on it — the
   // review loop the old app's next/prev-arrhythmia buttons drove.
-  async function goToBeatOfInterest(index: number) {
-    if (beatsOfInterest.length === 0) return
+  //
+  // `pick` chooses the beat once the parent has let the technician move on:
+  // a decision made in its question can change the list.
+  async function goToBeatOfInterest(pick: () => number | undefined) {
+    if (navTargets.length === 0) return
     const verdict = beforeBeatChange()
     if (verdict !== true) {
       const allowed = await verdict
@@ -2471,11 +2740,10 @@
         stayOnBeat()
         return
       }
-      if (beatsOfInterest.length === 0) return
     }
-    const clamped = Math.max(0, Math.min(beatsOfInterest.length - 1, index))
-    beatOfInterestIndex = clamped
-    const ts = beatsOfInterest[clamped]
+    const ts = pick()
+    if (ts === undefined) return
+    navTs = ts
     // The technician's own choice: it replaces a flag selection still waiting
     // for detection, and supersedes a flag jump still waiting on its fetch.
     noteManualSelection()
@@ -2500,27 +2768,39 @@
       const fetched = lastBeats.find((b) => b.ts === ts)
       // Still the beat the technician asked for? A newer jump may have
       // superseded this one while the fetch was in flight.
-      if (fetched && beatsOfInterest[beatOfInterestIndex] === ts) onBeatSelect?.(fetched)
+      if (fetched && navTs === ts) onBeatSelect?.(fetched)
     }
   }
 
   function handleFirstBeatOfInterest() {
-    void goToBeatOfInterest(0)
+    void goToBeatOfInterest(() => navTargets[0])
   }
 
+  // From "nowhere yet", stepping back lands on the last one and forward on
+  // the first; both wrap around at the ends.
   function handlePrevBeatOfInterest() {
-    // From "nowhere yet", stepping back lands on the last one rather than
-    // doing nothing.
-    void goToBeatOfInterest(beatOfInterestIndex <= 0 ? beatsOfInterest.length - 1 : beatOfInterestIndex - 1)
+    void goToBeatOfInterest(() => prevTarget(navTargets, navTs))
   }
 
   function handleNextBeatOfInterest() {
-    void goToBeatOfInterest(beatOfInterestIndex + 1 >= beatsOfInterest.length ? 0 : beatOfInterestIndex + 1)
+    void goToBeatOfInterest(() => nextTarget(navTargets, navTs))
   }
 
   function handleLastBeatOfInterest() {
-    void goToBeatOfInterest(beatsOfInterest.length - 1)
+    void goToBeatOfInterest(() => navTargets[navTargets.length - 1])
   }
+
+  /** Steps to the next flagged beat, as Next does (the Beat tab's "Start reviewing"). */
+  export function goToNextBeatOfInterest(): void {
+    handleNextBeatOfInterest()
+  }
+
+  // A beat the technician selects (a click, or another navigator) is where the
+  // walk carries on from.
+  $effect(() => {
+    const ts = selectedBeatTs
+    if (ts !== null) untrack(() => (navTs = ts))
+  })
 
   // The flagged beat's full record, once the graph holds it — beat detection
   // may still be queued (nothing to find), or the beat may be outside the
@@ -2948,58 +3228,195 @@
     pageBy(1)
   }
 
-  // The Trace menu. Choosing an item sets `showFiltered`; the effect that
-  // watches it refetches the visible range (and does nothing when the choice
-  // did not change).
-  const TRACE_DISPLAY_NOTE = 'This only changes the display, not the detected beats.'
-  let traceDescription: string = $derived(showFiltered ? 'High-pass, as used by beat detection' : 'As recorded')
-  let traceMenuLabel: string = $derived(
-    `Trace: ${showFiltered ? 'Filtered' : 'Raw'}, ${traceDescription.toLowerCase()}. Choose which waveform is drawn. ${TRACE_DISPLAY_NOTE}`,
-  )
-  let traceItems: MenuItem[] = $derived([
-    {
-      id: 'raw',
-      label: 'Raw: as recorded',
-      hint: `The recorded signal, exactly as recorded. ${TRACE_DISPLAY_NOTE}`,
-      checked: !showFiltered,
-      testid: 'trace-option-raw',
-      onSelect: () => (showFiltered = false),
-    },
-    {
-      id: 'filtered',
-      label: 'Filtered: high-pass, as used by beat detection',
-      hint: `The high-pass version of the signal that beat detection actually analyses (order and cutoff set in Settings). ${TRACE_DISPLAY_NOTE}`,
-      checked: showFiltered,
-      testid: 'trace-option-filtered',
-      onSelect: () => (showFiltered = true),
-    },
-  ])
-
-  function toggleHideRejected() {
-    hideRejected = !hideRejected
-  }
-
-  const REVIEW_GROUPS = ['reviewed', 'unreviewed'] as const
-
-  // The legend's Reviewed / Unreviewed chips drive the same `reviewFilter` as
-  // the "Show markers" buttons. Clicking a group that is shown hides it (only
-  // the other group stays); clicking a hidden one shows it again. The last
-  // group still shown cannot be hidden: that would hide every marker.
-  function toggleReviewGroup(group: 'reviewed' | 'unreviewed'): void {
-    if (reviewFilter === group) return
-    setReviewFilter(reviewFilter === 'all' ? (group === 'reviewed' ? 'unreviewed' : 'reviewed') : 'all')
-  }
-
-  function reviewGroupTitle(group: 'reviewed' | 'unreviewed'): string {
-    const name = group === 'reviewed' ? 'Reviewed' : 'Unreviewed'
-    const other = group === 'reviewed' ? 'Unreviewed' : 'Reviewed'
-    const what =
-      group === 'reviewed' ? 'filled: beats you have looked at or decided' : 'hollow: beats not looked at yet'
-    if (reviewFilter === group) {
-      return `${name} markers (${what}) are the only ones shown. One of Reviewed and Unreviewed must stay shown: show ${other} first to hide these.`
+  // What each beat type entry in the legend means.
+  function categoryHint(cat: DisplayCategory): string {
+    if (cat === 'normal') {
+      return 'Not flagged by arrhythmia detection. Beats you marked Not arrhythmia are Normal too, drawn with a slash.'
     }
-    if (reviewFilter === 'all') return `Hide ${name.toLowerCase()} markers (${what})`
-    return `Show ${name.toLowerCase()} markers again (${what})`
+    if (cat === 'unevaluated') return 'Arrhythmia detection has not been run on these beats yet.'
+    return 'Flagged by arrhythmia detection, or chosen in Beat details.'
+  }
+
+  // ---- Marker filters by review status -------------------------------------
+  // The legend's Review row: one entry per review status, named as in Beat
+  // details. Its swatches are drawn in a neutral color, since they show a
+  // marker's fill (or the slash), which applies to every beat type.
+  const REVIEW_STATUS_LABEL: Record<ReviewStatus, string> = {
+    unreviewed: 'Unreviewed',
+    reviewed: 'Reviewed · no decision',
+    confirmed: 'Arrhythmia',
+    rejected: 'Not arrhythmia',
+  }
+
+  const REVIEW_STATUS_TESTID: Record<ReviewStatus, string> = {
+    unreviewed: 'unreviewed',
+    reviewed: 'reviewed',
+    confirmed: 'arrhythmia',
+    rejected: 'not-arrhythmia',
+  }
+
+  const REVIEW_STATUS_HINT: Record<ReviewStatus, string> = {
+    unreviewed: 'Hollow marker: not looked at yet.',
+    reviewed:
+      'Lightly filled marker: looked at (selected for a few seconds, see Settings › Review, or acted on) without an Arrhythmia or Not arrhythmia decision.',
+    confirmed: 'Solid marker: you decided Arrhythmia. Its shape and color show the arrhythmia type.',
+    rejected:
+      'Solid Normal marker with a slash: you decided Not arrhythmia. The beat counts as Normal; the slash shows a flag was overruled there.',
+  }
+
+  function clickStatusChip(status: ReviewStatus, event: MouseEvent): void {
+    statusFilter = nextRowFilter(statusFilter, status, event.ctrlKey || event.metaKey)
+  }
+
+  function showAllBeats(): void {
+    typeFilter = { mode: 'all' }
+    statusFilter = { mode: 'all' }
+  }
+
+  // How a legend entry looks under its row's filter: shown as usual, picked
+  // (one of those shown alone), dimmed (not picked), or the one excluded.
+  type ChipState = 'normal' | 'picked' | 'dimmed' | 'excluded'
+  function chipState<K>(filter: RowFilter<K>, key: K): ChipState {
+    if (filter.mode === 'all') return 'normal'
+    if (filter.mode === 'only') return filter.keys.includes(key) ? 'picked' : 'dimmed'
+    return filter.key === key ? 'excluded' : 'normal'
+  }
+
+  // What a click on an entry does next, for its tooltip.
+  function chipTitle<K>(filter: RowFilter<K>, key: K, name: string, plural: string, hint: string): string {
+    const state = chipState(filter, key)
+    let action: string
+    if (state === 'excluded') action = `Hiding ${name}. Click to show all ${plural} again.`
+    else if (state === 'picked' && filter.mode === 'only' && filter.keys.length === 1)
+      action = `Showing only ${name}. Click to show everything except ${name}.`
+    else if (state === 'picked') action = `Click to show only ${name}, or Ctrl+click to stop showing it.`
+    else if (state === 'dimmed') action = `Click to show only ${name}, or Ctrl+click to show it too.`
+    else action = `Click to show only ${name}.`
+    return `${action} ${hint}`
+  }
+
+  // Beats per legend entry, counting only those the other row lets through.
+  function typeCount(cat: DisplayCategory): number | null {
+    if (!beatCounts) return null
+    const row = beatCounts[cat]
+    if (!row) return 0
+    let total = 0
+    for (const status of REVIEW_STATUSES) if (!hiddenStatuses.has(status)) total += row[status] ?? 0
+    return total
+  }
+
+  function statusCount(status: ReviewStatus): number | null {
+    if (!beatCounts) return null
+    let total = 0
+    for (const cat of DISPLAY_CATEGORIES) if (!hiddenCategories.has(cat)) total += beatCounts[cat]?.[status] ?? 0
+    return total
+  }
+
+  let shownBeatCount: number | null = $derived.by(() => {
+    if (!beatCounts) return null
+    let total = 0
+    for (const cat of DISPLAY_CATEGORIES) {
+      if (hiddenCategories.has(cat)) continue
+      for (const status of REVIEW_STATUSES) if (!hiddenStatuses.has(status)) total += beatCounts[cat]?.[status] ?? 0
+    }
+    return total
+  })
+
+  // "Not analysed yet" only matters while some beats are; it stays while
+  // the filter uses it, so the filter can always be undone from its entry.
+  function typeChipShown(cat: DisplayCategory): boolean {
+    if (cat !== 'unevaluated' || !beatCounts) return true
+    if (chipState(typeFilter, cat) !== 'normal') return true
+    return REVIEW_STATUSES.some((status) => (beatCounts?.unevaluated?.[status] ?? 0) > 0)
+  }
+
+  function describeRow<K>(filter: RowFilter<K>, label: (key: K) => string, everything: string): string {
+    if (filter.mode === 'all') return everything
+    if (filter.mode === 'except') return `all but ${label(filter.key)}`
+    return filter.keys.map(label).join(' or ')
+  }
+
+  let filterSummary: string = $derived(
+    [
+      describeRow<DisplayCategory>(typeFilter, (cat) => DISPLAY_CATEGORY_LABELS[cat], 'every beat type'),
+      describeRow<ReviewStatus>(statusFilter, (status) => REVIEW_STATUS_LABEL[status], 'any review status'),
+    ].join(' · '),
+  )
+
+  // ---- Time format and the lanes' labels --------------------------------------
+  // Times on screen follow Settings › Appearance › Time format (Automatic goes
+  // by the recording's length).
+  let timeStyle: TimeStyle = $derived(
+    resolveTimeStyle(graphPrefs.timeFormat, fullExtent ? fullExtent.end - fullExtent.start : null),
+  )
+
+  function timeAxisLabel(): string {
+    return timeStyle === 'clock' ? 'Time (h:mm:ss)' : 'Time (s)'
+  }
+
+  // The recording's length is what Automatic goes by elsewhere too (Beat details).
+  $effect(() => {
+    const extent = fullExtent
+    graphRecording.durationSeconds = extent ? extent.end - extent.start : null
+  })
+
+  // A change of format relabels the time axis.
+  $effect(() => {
+    const label = timeAxisLabel()
+    untrack(() => {
+      if (!chart) return
+      chart.axes[0].label = label
+      chart.redraw(false, true)
+    })
+  })
+
+  // Half the height of a lane's band, on the lane scale (0..1).
+  const LANE_BAND_HALF = 0.04
+
+  // The lowest point of the lanes at the top of the plot (this app's beats,
+  // and the report's under them when shown), on the lane scale.
+  function laneAreaBottom(): number {
+    return (reportLaneActive ? REPORT_LANE_Y : MARKER_LANE_Y) - LANE_BAND_HALF
+  }
+
+  // Whether an amplitude tick at `value` would land in the lanes.
+  function inLaneArea(u: uPlot, value: number): boolean {
+    const y = u.valToPos(value, 'y')
+    const bottom = u.valToPos(laneAreaBottom(), MARKER_LANE_SCALE)
+    return Number.isFinite(y) && Number.isFinite(bottom) && y <= bottom + 4
+  }
+
+  // Draws a faint band behind each lane with its name beside it, in the
+  // amplitude axis's gutter (kept free of ticks there, see `inLaneArea`), so
+  // the row of markers reads as beats rather than as part of the signal.
+  function laneLabelPlugin(): uPlot.Plugin {
+    function drawLane(u: uPlot, laneY: number, label: string) {
+      const ctx = u.ctx
+      const top = u.valToPos(laneY + LANE_BAND_HALF, MARKER_LANE_SCALE, true)
+      const bottom = u.valToPos(laneY - LANE_BAND_HALF, MARKER_LANE_SCALE, true)
+      if (!Number.isFinite(top) || !Number.isFinite(bottom)) return
+      ctx.save()
+      ctx.globalAlpha = 0.5
+      ctx.fillStyle = cssVar('--color-surface-hover', 'rgba(127, 127, 127, 0.08)')
+      ctx.beginPath()
+      ctx.rect(u.bbox.left, top, u.bbox.width, bottom - top)
+      ctx.fill()
+      ctx.globalAlpha = 1
+      ctx.fillStyle = axisColor()
+      ctx.font = `${Math.round(10 * uPlot.pxRatio)}px system-ui, sans-serif`
+      ctx.textAlign = 'right'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(label, u.bbox.left - 6 * uPlot.pxRatio, (top + bottom) / 2)
+      ctx.restore()
+    }
+    return {
+      hooks: {
+        drawClear: (u) => {
+          drawLane(u, MARKER_LANE_Y, 'Beats')
+          if (reportLaneActive) drawLane(u, REPORT_LANE_Y, 'Report')
+        },
+      },
+    }
   }
 
   function panZoomPlugin(): uPlot.Plugin {
@@ -3017,9 +3434,9 @@
           })
         },
         // Fires on every x-scale change regardless of source (mouse drag,
-        // wheel, zoom buttons, page/jump/focus, the slider itself) — one
-        // place to keep the slider's thumb position/width correct instead
-        // of threading a sync call through every one of those call sites.
+        // wheel, zoom buttons, page/jump/focus, the overview itself) — one
+        // place to keep the overview's view box right instead of threading a
+        // sync call through every one of those call sites.
         setScale: (u, key) => {
           if (key !== 'x') return
           const { min, max } = u.scales.x
@@ -3171,6 +3588,8 @@
       // torn down separately or it outlives the component.
       endActiveDrag?.()
       endToolsDrag?.()
+      endOverviewDrag?.(false)
+      graphRecording.durationSeconds = null
       chart?.destroy()
       chart = undefined
       chartReady = false
@@ -3252,8 +3671,27 @@
           // is switched off entirely rather than left as visual noise.
           legend: { show: false },
           axes: [
-            { stroke: () => axisColor(), grid: { stroke: () => gridColor(), width: 1 }, ticks: { stroke: () => axisColor() } },
-            { stroke: () => axisColor(), grid: { stroke: () => gridColor(), width: 1 }, ticks: { stroke: () => axisColor() } },
+            {
+              stroke: () => axisColor(),
+              grid: { stroke: () => gridColor(), width: 1 },
+              ticks: { stroke: () => axisColor() },
+              label: timeAxisLabel(),
+              labelSize: 18,
+              labelGap: 0,
+              incrs: TIME_AXIS_INCREMENTS,
+              values: (_u, splits, _axisIdx, _space, increment) =>
+                splits.map((value) => formatAxisTime(value, increment, timeStyle)),
+            },
+            {
+              stroke: () => axisColor(),
+              grid: { stroke: () => gridColor(), width: 1 },
+              ticks: { stroke: () => axisColor() },
+              label: 'Amplitude',
+              labelSize: 18,
+              labelGap: 0,
+              // The lanes at the top are not amplitude: no ticks there.
+              filter: (u, splits) => splits.map((value) => (inLaneArea(u, value) ? null : value)),
+            },
             // The marker lane has no visible axis; declaring it (hidden)
             // just tells uPlot the scale runs vertically.
             { scale: MARKER_LANE_SCALE, show: false, side: 1 },
@@ -3261,11 +3699,12 @@
           series: [
             {},
             { stroke: () => waveformColor(), width: 1.5, spanGaps: true },
-            ...MARKER_BUCKETS.map((bucket) => categoryMarkerSeries(bucket.category, bucket.reviewed)),
+            ...MARKER_BUCKETS.map((bucket) => categoryMarkerSeries(bucket.category, bucket.level)),
             selectionHighlightSeries(),
             rejectedOverlaySeries(),
           ],
           plugins: [
+            laneLabelPlugin(),
             panZoomPlugin(),
             badDataPlugin(),
             flagPlugin(),
@@ -3283,9 +3722,9 @@
         toChartData(merged),
         containerEl,
       )
-      // Seeds the slider immediately rather than waiting on the `setScale`
-      // hook to have fired by now — belt-and-braces, since it's cheap and
-      // means the slider never briefly shows a stale/zeroed range.
+      // Seeds the overview's view box immediately rather than waiting on the
+      // `setScale` hook to have fired by now, so it never briefly shows a
+      // stale or zeroed range.
       sliderCenter = (fullExtent.start + fullExtent.end) / 2
       sliderHalfWidth = (fullExtent.end - fullExtent.start) / 2
       applyFilters()
@@ -3450,7 +3889,10 @@
     }
     if (active === previousReportLaneActive) return
     previousReportLaneActive = active
-    untrack(() => rerangeForReportLane())
+    untrack(() => {
+      rerangeForReportLane()
+      chart?.redraw(false, true)
+    })
   })
 
   // Re-draws the selection-highlight ring whenever the parent's selected
@@ -3462,11 +3904,10 @@
     applySelectionHighlight()
   })
 
-  // Re-applies the legend's category/review-state filters whenever either
-  // changes — see `applyFilters`.
+  // Re-applies the legend's beat type filter whenever it changes — see
+  // `applyFilters`.
   $effect(() => {
     hiddenCategories
-    reviewFilter
     applyFilters()
   })
 
@@ -3566,14 +4007,14 @@
         case 'n':
         case 'N':
         case 'ArrowRight':
-          if (beatsOfInterest.length === 0) return
+          if (navTargets.length === 0) return
           event.preventDefault()
           handleNextBeatOfInterest()
           break
         case 'p':
         case 'P':
         case 'ArrowLeft':
-          if (beatsOfInterest.length === 0) return
+          if (navTargets.length === 0) return
           event.preventDefault()
           handlePrevBeatOfInterest()
           break
@@ -3629,11 +4070,11 @@
     chart?.redraw()
   })
 
-  // Hiding/showing rejected beats changes the DATA (see
+  // Hiding/showing beats by review status changes the DATA (see
   // `buildBeatAlignedData`), not just series visibility, so it needs a
   // re-merge — but no network round trip, since the beats are already held.
   $effect(() => {
-    hideRejected
+    hiddenStatuses
     applySelectionHighlight()
   })
 
@@ -3681,13 +4122,8 @@
     void refetch(view.min, view.max, view.max >= fullExtent.end ? { pad: false } : {})
   }
 
-  // Positions a bad-data mark within the marks bar as a percentage of the
-  // full file extent (not the currently panned/zoomed window) — see the
-  // `badDataMarks` declaration above for why. By the time any mark can
-  // exist, a drag on the plot must have happened, which means `fullExtent`
-  // is already set (it's assigned before the chart — and therefore before
-  // any drag is possible — in onMount), so no reactivity on `fullExtent`
-  // itself is needed for these to stay correct.
+  // Positions a bad-data mark within the overview strip as a percentage of
+  // the full file extent (not the currently panned/zoomed window).
   function markLeftPct(mark: BadDataMark): number {
     if (!fullExtent) return 0
     const range = fullExtent.end - fullExtent.start
@@ -3705,6 +4141,96 @@
     return Math.max(0.5, Math.min(100, (width / range) * 100))
   }
 </script>
+
+{#snippet graphToolbar()}
+  <!-- The graph's own tools, in one slim row: how much is on screen, then
+       editing the beats and marks, then focus mode. Under the plot normally;
+       in the floating tools in focus mode. -->
+  <div class="ecg-graph-toolbar" role="toolbar" aria-label="Graph tools" data-testid="graph-toolbar">
+    <div class="toolbar-group" role="group" aria-label="View">
+      <span class="toolbar-group-label">View</span>
+      <button
+        type="button"
+        class="btn btn-sm"
+        class:btn-active={viewChanged}
+        data-testid="reset-view-button"
+        title="Back to the opening view (the first seconds of the recording)"
+        onclick={handleResetView}
+      >
+        <Icon name="refresh-cw" size={14} /> Reset
+      </button>
+      <span class="zoom-pair" role="group" aria-label="Zoom time">
+        <span class="zoom-pair-label" aria-hidden="true" title="Time">⟷</span>
+        <button type="button" class="btn btn-sm btn-icon" data-testid="zoom-out-button" title="Show more time (zoom out)" onclick={handleZoomOut}>
+          <Icon name="zoom-out" size={14} />
+        </button>
+        <button type="button" class="btn btn-sm btn-icon" data-testid="zoom-in-button" title="Show less time (zoom in)" onclick={handleZoomIn}>
+          <Icon name="zoom-in" size={14} />
+        </button>
+      </span>
+      <span class="zoom-pair" role="group" aria-label="Zoom amplitude">
+        <span class="zoom-pair-label" aria-hidden="true" title="Amplitude">↕</span>
+        <button
+          type="button"
+          class="btn btn-sm btn-icon"
+          data-testid="zoom-out-y-button"
+          title="Zoom out on the amplitude (or hold Shift and scroll)"
+          onclick={handleZoomOutY}
+        >
+          <Icon name="zoom-out" size={14} />
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-icon"
+          data-testid="zoom-in-y-button"
+          title="Zoom in on the amplitude (or hold Shift and scroll)"
+          onclick={handleZoomInY}
+        >
+          <Icon name="zoom-in" size={14} />
+        </button>
+      </span>
+    </div>
+    <div class="toolbar-group" role="group" aria-label="Edit">
+      <span class="toolbar-group-label">Edit</span>
+      <button
+        type="button"
+        class="btn btn-sm"
+        class:btn-active={badDataMode}
+        data-testid="bad-data-mode-button"
+        aria-pressed={badDataMode}
+        title={badDataMode ? 'Leave bad-data marking (Esc)' : 'Mark unusable stretches of trace (B)'}
+        onclick={toggleBadDataMode}
+      >
+        <Icon name="crop" size={14} />
+        {badDataMode ? 'Exit bad data mode' : 'Mark bad data'}
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm"
+        class:btn-active={addBeatMode}
+        data-testid="add-beat-mode-button"
+        aria-pressed={addBeatMode}
+        title={addBeatMode ? 'Leave add-beat mode (Esc)' : 'Add a beat the detector missed (A)'}
+        onclick={toggleAddBeatMode}
+      >
+        <Icon name="plus" size={14} />
+        {addBeatMode ? 'Exit add beat' : 'Add beat'}
+      </button>
+    </div>
+    <button
+      type="button"
+      class="btn btn-sm toolbar-focus"
+      class:btn-active={fullscreen}
+      data-testid="fullscreen-graph-button"
+      title={fullscreen ? 'Leave focus mode (Esc)' : 'Focus mode: fill the window (F)'}
+      aria-pressed={fullscreen}
+      onclick={toggleFullscreen}
+    >
+      <Icon name={fullscreen ? 'minimize' : 'maximize'} size={14} />
+      {fullscreen ? 'Exit focus' : 'Focus'}
+    </button>
+  </div>
+{/snippet}
 
 <div class="ecg-graph" class:fullscreen data-testid="ecg-graph" data-channel={channel}>
   <!-- In focus mode this whole block detaches into a floating panel over
@@ -3751,17 +4277,18 @@
     {/if}
 
     {#if !(fullscreen && toolsCollapsed)}
-  <!-- Beat-of-interest navigation: the primary review loop. The graph opens
-       focused on the first flagged beat rather than the whole file, and
-       these controls walk the technician through the rest. -->
-  <div class="beat-nav" data-testid="beat-of-interest-nav">
-    <div class="beat-nav-controls">
+  <!-- The review bar: steps through the flagged beats, the review loop.
+       Previous / Next follow the legend's filters, so a filtered legend
+       walks just the beats it shows. -->
+  <div class="beat-nav review-bar" data-testid="beat-of-interest-nav">
+    <div class="beat-nav-controls review-bar-main" role="group" aria-label="Flagged beats">
       <button
         type="button"
-        class="btn btn-sm"
+        class="btn btn-sm btn-icon"
         data-testid="first-beat-of-interest-button"
-        title="First beat of interest"
-        disabled={beatsOfInterest.length === 0}
+        title="First flagged beat"
+        aria-label="First flagged beat"
+        disabled={navTargets.length === 0}
         onclick={handleFirstBeatOfInterest}
       >
         <Icon name="skip-back" size={14} />
@@ -3770,37 +4297,43 @@
         type="button"
         class="btn btn-sm"
         data-testid="prev-beat-of-interest-button"
-        title="Previous beat of interest (P or Left arrow)"
-        disabled={beatsOfInterest.length === 0}
+        title="Previous flagged beat (P or Left arrow)"
+        disabled={navTargets.length === 0}
         onclick={handlePrevBeatOfInterest}
       >
-        <Icon name="chevron-left" size={14} />
+        <Icon name="chevron-left" size={14} /> Previous
       </button>
-      <span class="beat-nav-counter" data-testid="beat-of-interest-counter">
-        {#if beatsOfInterest.length === 0}
-          No beats of interest
-        {:else if beatOfInterestIndex < 0}
-          {beatsOfInterest.length} beats of interest
+      <span class="beat-nav-counter" data-testid="beat-of-interest-counter" aria-live="polite">
+        {#if beatsOfInterest.length === 0 && navTargets.length === 0}
+          No flagged beats
+        {:else if navTargets.length === 0}
+          No flagged beats match the legend filter
+        {:else if navIndex < 0}
+          {navTargets.length} flagged {navTargets.length === 1 ? 'beat' : 'beats'}{#if filtersActive}&nbsp;shown{/if}
         {:else}
-          Beat of interest {beatOfInterestIndex + 1} of {beatsOfInterest.length}
+          Beat <strong>{navIndex + 1}</strong> of {navTargets.length} {filtersActive ? 'shown' : 'flagged'}
+        {/if}
+        {#if filtersActive && beatsOfInterest.length > 0}
+          <span class="review-bar-total" data-testid="beat-of-interest-total">· {beatsOfInterest.length} flagged in all</span>
         {/if}
       </span>
       <button
         type="button"
         class="btn btn-sm"
         data-testid="next-beat-of-interest-button"
-        title="Next beat of interest (N or Right arrow)"
-        disabled={beatsOfInterest.length === 0}
+        title="Next flagged beat (N or Right arrow)"
+        disabled={navTargets.length === 0}
         onclick={handleNextBeatOfInterest}
       >
-        <Icon name="chevron-right" size={14} />
+        Next <Icon name="chevron-right" size={14} />
       </button>
       <button
         type="button"
-        class="btn btn-sm"
+        class="btn btn-sm btn-icon"
         data-testid="last-beat-of-interest-button"
-        title="Last beat of interest"
-        disabled={beatsOfInterest.length === 0}
+        title="Last flagged beat"
+        aria-label="Last flagged beat"
+        disabled={navTargets.length === 0}
         onclick={handleLastBeatOfInterest}
       >
         <Icon name="skip-forward" size={14} />
@@ -3838,7 +4371,7 @@
         >
           {#if currentFlag}
             {@const score = formatPrediction(currentFlag.prediction)}
-            {FLAG_KIND_LABEL[currentFlag.kind]} {flagIndex + 1} of {flaggedTimes.length} · {formatFlagTime(currentFlag.ts)}{score ? ` · ${score}` : ''}
+            {FLAG_KIND_LABEL[currentFlag.kind]} {flagIndex + 1} of {flaggedTimes.length} · {formatTime(currentFlag.ts, timeStyle, 3)}{score ? ` · ${score}` : ''}
             {#if flagBeatMissing}
               <span class="flag-nav-missing" data-testid="flag-no-beat" title={FLAG_NO_BEAT_TITLE}>· no detected beat here</span>
             {/if}
@@ -3926,219 +4459,11 @@
       </div>
     {/if}
 
-    <div class="beat-nav-controls">
-      <button
-        type="button"
-        class="btn btn-sm"
-        data-testid="jump-to-start-button"
-        title="Start of recording"
-        onclick={handleJumpToStart}
-      >
-        <Icon name="skip-back" size={14} /> Start
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        data-testid="prev-window-button"
-        title="Previous window"
-        onclick={handlePrevWindow}
-      >
-        <Icon name="chevron-left" size={14} />
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        data-testid="next-window-button"
-        title="Next window"
-        onclick={handleNextWindow}
-      >
-        <Icon name="chevron-right" size={14} />
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        data-testid="jump-to-end-button"
-        title="End of recording"
-        onclick={handleJumpToEnd}
-      >
-        End <Icon name="skip-forward" size={14} />
-      </button>
-    </div>
-
-    <!-- Keyboard hints and the marker filter share one row: the filter used
-         to sit in the legend under the plot, below the fold on most
-         screens. It stays even with no beats of interest (only the hints
-         depend on those). -->
-    <div class="nav-hint-row">
-      {#if beatsOfInterest.length > 0 || flaggedTimes.length > 0 || reportLoaded}
-        <ul class="nav-hint" data-testid="beat-nav-hint" aria-label="Keyboard shortcuts">
-          {#if beatsOfInterest.length > 0}
-            <li><kbd>N</kbd> Next</li>
-            <li><kbd>P</kbd> Previous</li>
-          {/if}
-          {#if flaggedTimes.length > 0}
-            <li><kbd>[</kbd> <kbd>]</kbd> Model flags</li>
-          {/if}
-          {#if reportLoaded}
-            <li data-testid="report-nav-hint"><kbd>,</kbd> <kbd>.</kbd> Report labels</li>
-          {/if}
-          {#if beatsOfInterest.length > 0}
-            <li><kbd>C</kbd> Arrhythmia</li>
-            <li><kbd>R</kbd> Not arrhythmia</li>
-          {/if}
-        </ul>
-      {/if}
-      <div class="ecg-legend-review-filter" role="radiogroup" aria-label="Filter by review status">
-        <span
-          class="legend-filter-label"
-          data-testid="marker-filter-label"
-          title="Hide or show beat markers by category, by review status, or the beats marked Not arrhythmia. This never changes the signal or the saved beats."
-        >
-          Show markers
-        </span>
-        <button
-          type="button"
-          class="btn btn-sm"
-          class:btn-active={reviewFilter === 'all'}
-          data-testid="review-filter-all"
-          onclick={() => setReviewFilter('all')}
-        >
-          All
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm"
-          class:btn-active={reviewFilter === 'reviewed'}
-          data-testid="review-filter-reviewed"
-          onclick={() => setReviewFilter('reviewed')}
-        >
-          Reviewed
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm"
-          class:btn-active={reviewFilter === 'unreviewed'}
-          data-testid="review-filter-unreviewed"
-          onclick={() => setReviewFilter('unreviewed')}
-        >
-          Unreviewed
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm hide-not-arrhythmia-toggle"
-          class:btn-active={hideRejected}
-          data-testid="hide-rejected-toggle"
-          aria-pressed={hideRejected}
-          title={hideRejected
-            ? 'Beats marked Not arrhythmia are hidden. Click to show them again.'
-            : 'Hide beats marked Not arrhythmia, without deleting them'}
-          onclick={toggleHideRejected}
-        >
-          <Icon name="eye-off" size={14} />
-          <span class="btn-label-ellipsis">{hideRejected ? 'Not arrhythmia hidden' : 'Hide not arrhythmia'}</span>
-        </button>
-      </div>
-    </div>
   </div>
 
-  <div class="ecg-graph-toolbar">
-    <div class="trace-group" role="group" aria-label="Trace display">
-      <span class="trace-group-label">Trace</span>
-      <MenuButton
-        items={traceItems}
-        label={traceMenuLabel}
-        testid="toggle-filtered-signal-button"
-        triggerClass="btn btn-sm trace-menu-trigger"
-      >
-        {#snippet trigger()}
-          <Icon name="filter" size={14} />
-          <span class="trace-trigger-text">
-            <span class="trace-trigger-choice">{showFiltered ? 'Filtered' : 'Raw'}</span>
-            <span class="trace-trigger-desc" data-testid="trace-filter-hint" title={traceDescription}>
-              {traceDescription}
-            </span>
-          </span>
-          <Icon name="chevron-down" size={12} />
-        {/snippet}
-      </MenuButton>
-    </div>
-    <div class="zoom-group">
-      <span class="zoom-group-label">X</span>
-      <button type="button" class="btn btn-sm" data-testid="zoom-in-button" title="Zoom in (X)" onclick={handleZoomIn}>
-        <Icon name="zoom-in" size={14} />
-      </button>
-      <button type="button" class="btn btn-sm" data-testid="zoom-out-button" title="Zoom out (X)" onclick={handleZoomOut}>
-        <Icon name="zoom-out" size={14} />
-      </button>
-    </div>
-    <div class="zoom-group">
-      <span class="zoom-group-label">Y</span>
-      <button
-        type="button"
-        class="btn btn-sm"
-        data-testid="zoom-in-y-button"
-        title="Zoom in (Y) — or hold Shift and scroll"
-        onclick={handleZoomInY}
-      >
-        <Icon name="zoom-in" size={14} />
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        data-testid="zoom-out-y-button"
-        title="Zoom out (Y) — or hold Shift and scroll"
-        onclick={handleZoomOutY}
-      >
-        <Icon name="zoom-out" size={14} />
-      </button>
-    </div>
-    <button
-      type="button"
-      class="btn btn-sm"
-      class:btn-active={viewChanged}
-      data-testid="reset-view-button"
-      title="Back to the opening view (the first seconds of the recording)"
-      onclick={handleResetView}
-    >
-      <Icon name="refresh-cw" size={14} /> Reset view
-    </button>
-    <button
-      type="button"
-      class="btn btn-sm"
-      class:btn-active={badDataMode}
-      data-testid="bad-data-mode-button"
-      aria-pressed={badDataMode}
-      title={badDataMode ? 'Leave bad-data marking (Esc)' : 'Mark unusable stretches of trace (B)'}
-      onclick={toggleBadDataMode}
-    >
-      <Icon name="crop" size={14} />
-      {badDataMode ? 'Exit bad data mode' : 'Mark bad data'}
-    </button>
-    <button
-      type="button"
-      class="btn btn-sm"
-      class:btn-active={addBeatMode}
-      data-testid="add-beat-mode-button"
-      aria-pressed={addBeatMode}
-      title={addBeatMode ? 'Leave add-beat mode (Esc)' : 'Add a beat the detector missed (A)'}
-      onclick={toggleAddBeatMode}
-    >
-      <Icon name="plus" size={14} />
-      {addBeatMode ? 'Exit add beat' : 'Add beat'}
-    </button>
-    <button
-      type="button"
-      class="btn btn-sm"
-      class:btn-active={fullscreen}
-      data-testid="fullscreen-graph-button"
-      title={fullscreen ? 'Leave focus mode (Esc)' : 'Focus mode — fill the window (F)'}
-      aria-pressed={fullscreen}
-      onclick={toggleFullscreen}
-    >
-      <Icon name={fullscreen ? 'minimize' : 'maximize'} size={14} />
-      {fullscreen ? 'Exit focus' : 'Focus'}
-    </button>
-  </div>
+  {#if fullscreen}
+    {@render graphToolbar()}
+  {/if}
     {/if}
   </div>
 
@@ -4157,7 +4482,7 @@
       <Icon name="plus" size={14} />
       {#if pendingBeat}
         <span data-testid="add-beat-pending">
-          <strong>New beat at {pendingBeat.ts.toFixed(3)} s</strong>
+          <strong>New beat at {formatTime(pendingBeat.ts, timeStyle, 3)}</strong>
           ({pendingBeat.source === 'snapped' ? 'snapped to the nearest peak' : 'placed exactly where you clicked'}).
           Click elsewhere to move it, or confirm.
         </span>
@@ -4243,31 +4568,6 @@
     bind:clientWidth={containerWidth}
   ></div>
 
-  {#if chartReady && fullExtent}
-    {@const spanStart = fullExtent.start + sliderHalfWidth}
-    {@const spanEnd = fullExtent.end - sliderHalfWidth}
-    {@const sliderDisabled = spanStart >= spanEnd}
-    {@const sliderMin = sliderDisabled ? (fullExtent.start + fullExtent.end) / 2 : spanStart}
-    {@const sliderMax = sliderDisabled ? sliderMin : spanEnd}
-    <!-- X-axis only: drag to move the visible window left/right along the
-         recording. Stays in sync with the graph's own mouse pan/zoom via
-         the `setScale` hook in `panZoomPlugin`, and vice versa. No Y slider
-         — Y is amplitude, not a position to scroll through. -->
-    <input
-      type="range"
-      class="x-range-slider"
-      data-testid="x-range-slider"
-      aria-label="Scroll graph horizontally"
-      min={sliderMin}
-      max={sliderMax}
-      step="any"
-      value={sliderCenter}
-      disabled={sliderDisabled}
-      oninput={handleXSliderInput}
-      onchange={handleXSliderChange}
-    />
-  {/if}
-
   {#if showFocusOverlay && overlayPos}
     <div
       class="focus-overlay"
@@ -4310,32 +4610,108 @@
     </div>
   {/if}
 
-  <!-- Whole-file overview of the marks: the shading on the chart itself
-       (see badDataPlugin) covers the visible range, this covers everything
-       off-screen too. Only shown once the file has marks — with none there
-       is nothing to overview, and marking itself starts from the toolbar's
-       "Mark bad data", not from this strip. -->
-  {#if badDataMarks.length > 0}
-    <div class="marks-strip-row">
-      <span class="marks-strip-label">
-        Bad data
-        <span class="marks-count">{badDataMarks.length}</span>
-      </span>
-      <div data-testid="bad-data-marks-bar" class="bad-data-marks-bar">
-        {#each badDataMarks as mark (mark.id)}
-          <button
-            type="button"
-            data-testid="bad-data-mark"
-            class="bad-data-mark"
-            style={`left: ${markLeftPct(mark)}%; width: ${markWidthPct(mark)}%`}
-            class:selected={mark.id === selectedMarkId}
-            onclick={() => selectMark(mark)}
-            title={`Bad data ${mark.start.toFixed(2)}–${mark.stop.toFixed(2)} (click to edit or delete)`}
-            aria-label={`Bad data mark from ${mark.start.toFixed(2)} to ${mark.stop.toFixed(2)}, click to edit or delete`}
-          ></button>
-        {/each}
+  <!-- The whole recording at a glance, under the graph: where the flagged
+       beats are (by where their review stands), the bad-data marks (click
+       one to edit it), and a box for the part on screen. Drag the box or
+       click beside it to move there; the buttons either side page through
+       the recording at the current zoom. -->
+  {#if chartReady && fullExtent}
+    {@const span = fullExtent.end - fullExtent.start}
+    {@const viewStart = sliderCenter - sliderHalfWidth}
+    {@const viewEnd = sliderCenter + sliderHalfWidth}
+    {@const boxLeft = span > 0 ? Math.max(0, Math.min(100, ((viewStart - fullExtent.start) / span) * 100)) : 0}
+    {@const boxWidth = span > 0 ? Math.max(0.6, Math.min(100 - boxLeft, ((viewEnd - viewStart) / span) * 100)) : 100}
+    <div class="overview-row" data-testid="overview-row">
+      <div class="overview-pager" role="group" aria-label="Page back">
+        <button
+          type="button"
+          class="btn btn-sm btn-icon"
+          data-testid="jump-to-start-button"
+          title="Start of the recording"
+          aria-label="Start of the recording"
+          onclick={handleJumpToStart}
+        >
+          <Icon name="skip-back" size={14} />
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-icon"
+          data-testid="prev-window-button"
+          title="Previous window (Page Up on the overview)"
+          aria-label="Previous window"
+          onclick={handlePrevWindow}
+        >
+          <Icon name="chevron-left" size={14} />
+        </button>
+      </div>
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="overview"
+        class:dragging={overviewDragging}
+        data-testid="overview-strip"
+        bind:this={overviewEl}
+        bind:clientWidth={overviewWidth}
+        onpointerdown={handleOverviewPointerDown}
+        title="The whole recording: flagged beats (amber to review, blue looked at, green decided) and bad data (red). Drag the box or click to move."
+      >
+        <canvas class="overview-canvas" bind:this={overviewCanvas} aria-hidden="true"></canvas>
+        {#if badDataMarks.length > 0}
+          <div data-testid="bad-data-marks-bar" class="bad-data-marks-bar">
+            {#each badDataMarks as mark (mark.id)}
+              <button
+                type="button"
+                data-testid="bad-data-mark"
+                class="bad-data-mark"
+                style={`left: ${markLeftPct(mark)}%; width: ${markWidthPct(mark)}%`}
+                class:selected={mark.id === selectedMarkId}
+                onclick={() => selectMark(mark)}
+                title={`Bad data ${formatTime(mark.start, timeStyle, 2)} to ${formatTime(mark.stop, timeStyle, 2)} (click to edit or delete)`}
+                aria-label={`Bad data mark from ${formatTime(mark.start, timeStyle, 2)} to ${formatTime(mark.stop, timeStyle, 2)}, click to edit or delete`}
+              ></button>
+            {/each}
+          </div>
+        {/if}
+        <div
+          class="overview-viewport"
+          role="slider"
+          tabindex="0"
+          data-testid="overview-viewport"
+          aria-label="Part of the recording on screen"
+          aria-valuemin={fullExtent.start}
+          aria-valuemax={fullExtent.end}
+          aria-valuenow={sliderCenter}
+          aria-valuetext={`${formatTime(viewStart, timeStyle, 2)} to ${formatTime(viewEnd, timeStyle, 2)}`}
+          style={`left: ${boxLeft}%; width: ${boxWidth}%`}
+          onkeydown={handleViewportKeydown}
+        ></div>
+      </div>
+      <div class="overview-pager" role="group" aria-label="Page forward">
+        <button
+          type="button"
+          class="btn btn-sm btn-icon"
+          data-testid="next-window-button"
+          title="Next window (Page Down on the overview)"
+          aria-label="Next window"
+          onclick={handleNextWindow}
+        >
+          <Icon name="chevron-right" size={14} />
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-icon"
+          data-testid="jump-to-end-button"
+          title="End of the recording"
+          aria-label="End of the recording"
+          onclick={handleJumpToEnd}
+        >
+          <Icon name="skip-forward" size={14} />
+        </button>
       </div>
     </div>
+  {/if}
+
+  {#if !fullscreen}
+    {@render graphToolbar()}
   {/if}
 
   {#if selectedMark}
@@ -4394,119 +4770,156 @@
     </div>
   {/if}
 
-  <!-- Legend doubles as the marker filter: each entry toggles that
-       category's visibility on the graph. -->
+  <!-- The legend doubles as the marker filter. It reads a marker in two
+       parts, one row each: its shape and color say what kind of beat it is,
+       its fill (and the Not arrhythmia slash) say where its review stands.
+       A click on an entry shows only those beats, a second click shows
+       everything except them, a third shows everything again; the x on an
+       active entry, or Show all, undoes the filter. -->
   <div class="ecg-legend" data-testid="ecg-legend">
     <div class="ecg-legend-categories">
-      <span class="legend-total" data-testid="legend-beats-of-interest-count">
-        <Icon name="activity" size={12} />
-        {beatsOfInterest.length}
-        {beatsOfInterest.length === 1 ? 'beat' : 'beats'} of interest
-      </span>
-      <!-- The review key doubles as a filter too, on the same state as the
-           "Show markers" buttons above the graph (`reviewFilter`,
-           `hideRejected`), so the two always agree. -->
-      <div
-        class="legend-review-key"
-        data-testid="legend-review-key"
-        role="group"
-        aria-label="Markers by review status"
-        title="Every marker follows this: filled once you've looked at or decided the beat, hollow while unreviewed. A beat marked Not arrhythmia also gets a strike through it, since it keeps its normal color and shape underneath. Click an entry to hide or show those markers."
-      >
-        {#each REVIEW_GROUPS as group (group)}
-          {@const active = reviewFilter !== (group === 'reviewed' ? 'unreviewed' : 'reviewed')}
-          {@const locked = reviewFilter === group}
-          <button
-            type="button"
-            class="legend-chip"
-            class:legend-chip--inactive={!active}
-            class:legend-chip--locked={locked}
-            data-testid={`legend-toggle-${group}`}
-            aria-pressed={active}
-            aria-disabled={locked}
-            title={reviewGroupTitle(group)}
-            onclick={() => toggleReviewGroup(group)}
-          >
-            <svg class="legend-swatch" width="12" height="12" viewBox="-8 -8 16 16" aria-hidden="true">
-              {#if group === 'reviewed'}
-                <circle cx="0" cy="0" r="6" fill="currentColor" />
-              {:else}
-                <circle cx="0" cy="0" r="5" fill="none" stroke="currentColor" stroke-width="1.5" />
+      <div class="legend-row" data-testid="legend-type-key" role="group" aria-label="Beat type">
+        <span class="legend-row-title" title="A marker's shape and color say what kind of beat it is">Beat type</span>
+        {#each DISPLAY_CATEGORIES as cat (cat)}
+          {#if typeChipShown(cat)}
+            {@const chip = chipState(typeFilter, cat)}
+            {@const count = typeCount(cat)}
+            <span class="legend-chip-wrap" class:legend-chip-wrap--active={chip === 'picked' || chip === 'excluded'}>
+              <button
+                type="button"
+                class="legend-chip"
+                class:legend-chip--inactive={chip === 'dimmed' || chip === 'excluded'}
+                class:legend-chip--picked={chip === 'picked'}
+                class:legend-chip--excluded={chip === 'excluded'}
+                data-testid={`legend-toggle-${cat}`}
+                aria-pressed={!hiddenCategories.has(cat)}
+                title={chipTitle(typeFilter, cat, DISPLAY_CATEGORY_LABELS[cat], 'beat types', categoryHint(cat))}
+                onclick={(event) => clickTypeChip(cat, event)}
+                style={`--legend-color: var(${legendColorVarName(cat)})`}
+              >
+                <!-- "Not analysed yet" markers are drawn dimmed on the chart
+                     itself (see displayCategoryColor), matched here. -->
+                <svg
+                  class="legend-swatch"
+                  class:legend-swatch--dimmed={cat === 'unevaluated'}
+                  width="12"
+                  height="12"
+                  viewBox="-8 -8 16 16"
+                  aria-hidden="true"
+                >
+                  {#if DISPLAY_CATEGORY_SHAPE[cat] === 'circle'}
+                    <circle cx="0" cy="0" r="6" fill="currentColor" />
+                  {:else if DISPLAY_CATEGORY_SHAPE[cat] === 'bar'}
+                    <rect x="-7.5" y="-3.5" width="15" height="7" fill="currentColor" />
+                  {:else if DISPLAY_CATEGORY_SHAPE[cat] === 'square'}
+                    <rect x="-5" y="-5" width="10" height="10" fill="currentColor" />
+                  {:else if DISPLAY_CATEGORY_SHAPE[cat] === 'triangle'}
+                    <polygon points="0,-7 -6,5 6,5" fill="currentColor" />
+                  {:else if DISPLAY_CATEGORY_SHAPE[cat] === 'diamond'}
+                    <polygon points="0,-7 7,0 0,7 -7,0" fill="currentColor" />
+                  {:else if DISPLAY_CATEGORY_SHAPE[cat] === 'cross'}
+                    <path
+                      d="M-6,-3 L-3,-6 L0,-3 L3,-6 L6,-3 L3,0 L6,3 L3,6 L0,3 L-3,6 L-6,3 L-3,0 Z"
+                      fill="currentColor"
+                    />
+                  {:else}
+                    <rect x="-1.5" y="-6" width="3" height="12" fill="currentColor" />
+                    <rect x="-6" y="-1.5" width="12" height="3" fill="currentColor" />
+                  {/if}
+                </svg>
+                <span class="legend-chip-label">{DISPLAY_CATEGORY_LABELS[cat]}</span>
+                {#if count !== null}
+                  <span class="legend-chip-count" data-testid={`legend-count-${cat}`}>{count}</span>
+                {/if}
+              </button>
+              {#if chip === 'picked' || chip === 'excluded'}
+                <button
+                  type="button"
+                  class="legend-chip-clear"
+                  data-testid={`legend-clear-${cat}`}
+                  aria-label="Show every beat type"
+                  title="Show every beat type"
+                  onclick={() => (typeFilter = { mode: 'all' })}
+                >
+                  <Icon name="x" size={10} />
+                </button>
               {/if}
-            </svg>
-            <span class="legend-chip-label">{group === 'reviewed' ? 'Reviewed' : 'Unreviewed'}</span>
-          </button>
+            </span>
+          {/if}
         {/each}
-        <!-- A beat marked Not arrhythmia draws as normal (see
-             rejectedOverlaySeries' own comment), so on its own it would
-             render identically to a never-flagged "Normal" beat — this
-             strike is the only thing on the chart that still marks it as
-             not an arrhythmia rather than merely normal, so it needs its own
-             key entry here rather than being folded into the category
-             legend beside it. -->
-        <button
-          type="button"
-          class="legend-chip"
-          class:legend-chip--inactive={hideRejected}
-          data-testid="legend-toggle-not-arrhythmia"
-          aria-pressed={!hideRejected}
-          title={hideRejected
-            ? 'Not arrhythmia: beats marked Not arrhythmia are hidden. Click to show them again.'
-            : 'Not arrhythmia: hide beats marked Not arrhythmia (a normal marker with a strike through it), without deleting them'}
-          onclick={toggleHideRejected}
-        >
-          <svg class="legend-swatch" data-testid="legend-rejected-marker" width="12" height="12" viewBox="-8 -8 16 16" aria-hidden="true">
-            <circle cx="0" cy="0" r="6" fill="var(--color-success)" />
-            <line x1="-4.5" y1="-4.5" x2="4.5" y2="4.5" stroke="var(--color-danger)" stroke-width="2" stroke-linecap="round" />
-          </svg>
-          <span class="legend-chip-label">Not arrhythmia</span>
-        </button>
       </div>
-      {#each DISPLAY_CATEGORIES as cat (cat)}
-        {@const active = !hiddenCategories.has(cat)}
-        <button
-          type="button"
-          class="legend-chip"
-          class:legend-chip--inactive={!active}
-          data-testid={`legend-toggle-${cat}`}
-          aria-pressed={active}
-          title={`${active ? 'Hide' : 'Show'} ${DISPLAY_CATEGORY_LABELS[cat]}`}
-          onclick={() => toggleCategoryFilter(cat)}
-          style={`--legend-color: var(${legendColorVarName(cat)})`}
+      <div class="legend-row legend-review-key" data-testid="legend-review-key" role="group" aria-label="Review">
+        <span
+          class="legend-row-title"
+          title="A marker's fill says where its review stands, whatever the beat type: hollow, lightly filled, then solid. A slash marks a beat you decided is Not arrhythmia."
         >
-          <!-- "Not yet evaluated" markers are drawn dimmed on the chart
-               itself (see displayCategoryColor) — matched here with opacity
-               rather than full color so this swatch isn't a darker, more
-               solid version of what's actually on screen. -->
-          <svg
-            class="legend-swatch"
-            class:legend-swatch--dimmed={cat === 'unevaluated'}
-            width="12"
-            height="12"
-            viewBox="-8 -8 16 16"
-            aria-hidden="true"
-          >
-            {#if DISPLAY_CATEGORY_SHAPE[cat] === 'circle'}
-              <circle cx="0" cy="0" r="6" fill="currentColor" />
-            {:else if DISPLAY_CATEGORY_SHAPE[cat] === 'square'}
-              <rect x="-5" y="-5" width="10" height="10" fill="currentColor" />
-            {:else if DISPLAY_CATEGORY_SHAPE[cat] === 'triangle'}
-              <polygon points="0,-7 -6,5 6,5" fill="currentColor" />
-            {:else if DISPLAY_CATEGORY_SHAPE[cat] === 'diamond'}
-              <polygon points="0,-7 7,0 0,7 -7,0" fill="currentColor" />
-            {:else if DISPLAY_CATEGORY_SHAPE[cat] === 'cross'}
-              <path
-                d="M-6,-3 L-3,-6 L0,-3 L3,-6 L6,-3 L3,0 L6,3 L3,6 L0,3 L-3,6 L-6,3 L-3,0 Z"
-                fill="currentColor"
-              />
-            {:else}
-              <rect x="-1.5" y="-6" width="3" height="12" fill="currentColor" />
-              <rect x="-6" y="-1.5" width="12" height="3" fill="currentColor" />
+          Review
+        </span>
+        {#each REVIEW_STATUSES as status (status)}
+          {@const chip = chipState(statusFilter, status)}
+          {@const count = statusCount(status)}
+          <span class="legend-chip-wrap" class:legend-chip-wrap--active={chip === 'picked' || chip === 'excluded'}>
+            <button
+              type="button"
+              class="legend-chip"
+              class:legend-chip--inactive={chip === 'dimmed' || chip === 'excluded'}
+              class:legend-chip--picked={chip === 'picked'}
+              class:legend-chip--excluded={chip === 'excluded'}
+              data-testid={`legend-toggle-${REVIEW_STATUS_TESTID[status]}`}
+              aria-pressed={!hiddenStatuses.has(status)}
+              title={chipTitle(statusFilter, status, REVIEW_STATUS_LABEL[status], 'review statuses', REVIEW_STATUS_HINT[status])}
+              onclick={(event) => clickStatusChip(status, event)}
+              style="--legend-color: var(--color-text-muted)"
+            >
+              <svg
+                class="legend-swatch"
+                data-testid={status === 'rejected' ? 'legend-rejected-marker' : undefined}
+                width="12"
+                height="12"
+                viewBox="-8 -8 16 16"
+                aria-hidden="true"
+              >
+                {#if status === 'unreviewed'}
+                  <circle cx="0" cy="0" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5" />
+                {:else if status === 'reviewed'}
+                  <circle cx="0" cy="0" r="5.5" fill="currentColor" fill-opacity="0.3" stroke="currentColor" stroke-width="1.5" />
+                {:else}
+                  <circle cx="0" cy="0" r="6" fill="currentColor" />
+                  {#if status === 'rejected'}
+                    <line x1="-6" y1="-6" x2="6" y2="6" stroke="var(--color-danger)" stroke-width="2" stroke-linecap="round" />
+                  {/if}
+                {/if}
+              </svg>
+              <span class="legend-chip-label">{REVIEW_STATUS_LABEL[status]}</span>
+              {#if count !== null}
+                <span class="legend-chip-count" data-testid={`legend-count-${REVIEW_STATUS_TESTID[status]}`}>{count}</span>
+              {/if}
+            </button>
+            {#if chip === 'picked' || chip === 'excluded'}
+              <button
+                type="button"
+                class="legend-chip-clear"
+                data-testid={`legend-clear-${REVIEW_STATUS_TESTID[status]}`}
+                aria-label="Show every review status"
+                title="Show every review status"
+                onclick={() => (statusFilter = { mode: 'all' })}
+              >
+                <Icon name="x" size={10} />
+              </button>
             {/if}
-          </svg>
-          {DISPLAY_CATEGORY_LABELS[cat]}
-        </button>
-      {/each}
+          </span>
+        {/each}
+      </div>
+      {#if filtersActive}
+        <div class="legend-filter-summary" data-testid="legend-filter-summary" role="status">
+          <Icon name="filter" size={12} />
+          <span>
+            Showing {filterSummary}{#if shownBeatCount !== null}&nbsp;({shownBeatCount}
+              {shownBeatCount === 1 ? 'beat' : 'beats'}){/if}
+          </span>
+          <button type="button" class="btn btn-sm" data-testid="legend-show-all" onclick={showAllBeats}>Show all</button>
+        </div>
+      {/if}
     </div>
 
     <!-- Report labels: the key to the lane under this app's own markers, plus
@@ -4757,39 +5170,6 @@
     cursor: pointer;
   }
 
-  .marks-strip-row {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-  }
-
-  .marks-strip-label {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    flex-shrink: 0;
-    font-size: 0.7rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--color-text-muted, #5b6b7c);
-  }
-
-  .marks-count {
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--color-danger, #b91c1c);
-    color: #fff;
-    font-size: 0.65rem;
-  }
-
-  .ecg-graph-toolbar {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-    align-self: flex-end;
-  }
-
   .beat-nav {
     display: flex;
     flex-wrap: wrap;
@@ -4821,26 +5201,6 @@
     color: var(--color-text, #1f2933);
   }
 
-  /* Shortcut hints on the left, marker filter on the right. Takes over the
-     full-width row + top rule `.nav-hint` has on its own (that variant is
-     still used by itself in the focus overlay). */
-  .nav-hint-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-1) var(--space-3);
-    flex-basis: 100%;
-    padding-top: var(--space-1);
-    border-top: 1px solid var(--color-border, #d3dae1);
-  }
-
-  .nav-hint-row .nav-hint {
-    flex-basis: auto;
-    padding: 0;
-    border-top: none;
-  }
-
   .nav-hint li {
     display: inline-flex;
     align-items: center;
@@ -4861,75 +5221,132 @@
     text-align: center;
   }
 
-  .trace-group {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .trace-group-label,
-  .legend-filter-label {
-    font-size: var(--font-size-sm, 0.875rem);
-    font-weight: 600;
-    color: var(--color-text, #1f2933);
-  }
-
-  /* The Trace menu's button (rendered by MenuButton, hence :global): the
-     choice on top, its description underneath. Kept about as tall as the
-     other toolbar buttons, and free to shrink, the description giving way
-     with an ellipsis (its full text is in its title). */
-  .trace-group :global(.trace-menu-trigger) {
-    min-width: 0;
-    max-width: 100%;
-    gap: var(--space-1);
-    padding-top: 1px;
-    padding-bottom: 1px;
-    text-align: left;
-  }
-
-  .trace-group :global(.trace-menu-trigger svg) {
-    flex-shrink: 0;
-  }
-
-  .trace-trigger-text {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    min-width: 0;
-    line-height: 1.15;
-  }
-
-  .trace-trigger-desc {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 0.68rem;
-    font-weight: 400;
-    color: var(--color-text-muted, #5b6b7c);
-  }
-
-  /* A button whose label may be cut short (full text in its title). */
-  .hide-not-arrhythmia-toggle {
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .btn-label-ellipsis {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
   .beat-nav-counter {
     min-width: 12rem;
     text-align: center;
     font-size: var(--font-size-sm);
-    font-weight: 600;
+    font-weight: 500;
     font-variant-numeric: tabular-nums;
+  }
+
+  .review-bar-total {
+    color: var(--color-text-muted, #5b6b7c);
+    font-weight: 400;
+  }
+
+  .btn-icon {
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+
+  /* ---- Toolbar under the plot ------------------------------------------- */
+  .ecg-graph-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
+  }
+
+  .toolbar-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1);
+  }
+
+  .toolbar-group-label {
+    font-size: 0.65rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-text-muted, #5b6b7c);
+  }
+
+  .zoom-pair {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding-left: var(--space-1);
+    border-left: 1px solid var(--color-border, #d3dae1);
+  }
+
+  .zoom-pair-label {
+    padding: 0 2px;
+    font-size: 0.85rem;
+    color: var(--color-text-muted, #5b6b7c);
+    cursor: default;
+  }
+
+  .toolbar-focus {
+    margin-left: auto;
+  }
+
+  /* ---- Overview strip ----------------------------------------------------- */
+  .overview-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+
+  .overview-pager {
+    display: inline-flex;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .overview {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    height: 26px;
+    border: 1px solid var(--color-border, #d3dae1);
+    border-radius: var(--radius-sm, 4px);
+    background: var(--color-surface-raised, #f7f9fb);
+    overflow: hidden;
+    cursor: pointer;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .overview.dragging {
+    cursor: grabbing;
+  }
+
+  .overview-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
+  /* The marks sit along the strip's bottom edge, under the view box. */
+  .bad-data-marks-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 6px;
+  }
+
+  .overview-viewport {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 4px;
+    border: 2px solid var(--color-accent, #2563eb);
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--color-accent, #2563eb) 12%, transparent);
+    cursor: grab;
+  }
+
+  .overview.dragging .overview-viewport {
+    cursor: grabbing;
+  }
+
+  .overview-viewport:focus-visible {
+    outline: 2px solid var(--color-accent, #2563eb);
+    outline-offset: 2px;
   }
 
   /* "Model flags": its own boxed group in the flag kind's color (set inline
@@ -5074,34 +5491,6 @@
     color: var(--color-warning, #b45309);
   }
 
-  .legend-total {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    font-size: 0.75rem;
-    font-weight: 600;
-    padding: var(--space-1) var(--space-2);
-    border-radius: 999px;
-    background: var(--color-accent-soft, #eef1f5);
-    color: var(--color-accent, #2563eb);
-  }
-
-  .zoom-group {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    padding: 0 var(--space-1);
-    border: 1px solid var(--color-border, #d3dae1);
-    border-radius: var(--radius-sm, 4px);
-  }
-
-  .zoom-group-label {
-    font-size: 0.7rem;
-    font-weight: 600;
-    color: var(--color-text-muted, #5b6b7c);
-    padding: 0 2px;
-  }
-
   .btn-active {
     background: var(--color-accent-soft, #eef1f5);
     border-color: var(--color-accent, #2563eb);
@@ -5110,18 +5499,6 @@
 
   .ecg-graph-container {
     width: 100%;
-  }
-
-  .x-range-slider {
-    width: 100%;
-    margin: var(--space-1) 0 0;
-    accent-color: var(--color-accent, #2563eb);
-    cursor: ew-resize;
-  }
-
-  .x-range-slider:disabled {
-    cursor: default;
-    opacity: 0.5;
   }
 
   .mark-editor {
@@ -5190,23 +5567,11 @@
     margin-top: var(--space-2);
   }
 
-  /* Its only children are absolutely positioned marks, so it has no content
-     width of its own: without `flex: 1` it collapsed to 0px inside the row
-     and the strip was invisible. */
-  .bad-data-marks-bar {
-    position: relative;
-    flex: 1;
-    min-width: 0;
-    height: var(--space-3, 12px);
-    background: var(--color-border, #d3dae1);
-    border-radius: var(--radius-sm, 4px);
-    overflow: hidden;
-  }
-
   .bad-data-mark {
     position: absolute;
     top: 0;
     bottom: 0;
+    opacity: 0.55;
     /* Matches the shading painted on the chart itself and the count badge
        beside this strip (both red/danger) — this used to be the amber
        warning color, which made the same bad-data range look like two
@@ -5229,8 +5594,37 @@
 
   .ecg-legend-categories {
     display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  /* One row per part of a marker: beat type, then review. */
+  .legend-row {
+    display: flex;
     flex-wrap: wrap;
-    gap: var(--space-1);
+    align-items: center;
+    gap: 2px var(--space-1);
+    min-width: 0;
+  }
+
+  .legend-row-title {
+    flex: 0 0 4.5rem;
+    font-size: 0.65rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-text-muted);
+    white-space: nowrap;
+    cursor: help;
+  }
+
+  /* Chips may shrink, their label giving way with an ellipsis (the full name
+     is in each chip's title). */
+  .legend-row .legend-chip {
+    min-width: 0;
+    max-width: 100%;
   }
 
   .legend-chip {
@@ -5255,25 +5649,73 @@
     opacity: 0.4;
   }
 
+  /* An entry and the x that undoes its row's filter, joined as one pill. */
+  .legend-chip-wrap {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    max-width: 100%;
+    border-radius: 999px;
+  }
+
+  .legend-chip-wrap--active {
+    background: var(--color-accent-soft, #eef1f5);
+    box-shadow: inset 0 0 0 1px var(--color-accent, #2563eb);
+  }
+
+  .legend-chip-wrap--active .legend-chip:hover {
+    background: none;
+  }
+
+  .legend-chip--picked {
+    font-weight: 600;
+  }
+
+  .legend-chip--excluded .legend-chip-label {
+    text-decoration: line-through;
+  }
+
+  .legend-chip-count {
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--color-surface-hover, #eef1f5);
+    color: var(--color-text-muted, #5b6b7c);
+    font-size: 0.65rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .legend-chip-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    margin-right: 2px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: none;
+    color: var(--color-accent, #2563eb);
+    cursor: pointer;
+  }
+
+  .legend-chip-clear:hover {
+    background: var(--color-surface, #fff);
+  }
+
+  .legend-filter-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+    margin-top: 2px;
+    font-size: 0.75rem;
+    color: var(--color-text-muted, #5b6b7c);
+  }
+
   .legend-swatch {
     color: var(--legend-color, currentColor);
     flex-shrink: 0;
-  }
-
-  .legend-review-key {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  /* The review chips may shrink, their label giving way with an ellipsis
-     (the full name is in each chip's title). */
-  .legend-review-key .legend-chip {
-    min-width: 0;
-    max-width: 100%;
   }
 
   .legend-chip-label {
@@ -5283,28 +5725,10 @@
     white-space: nowrap;
   }
 
-  /* The only review group still shown: it cannot be hidden (see its title). */
-  .legend-chip--locked {
-    cursor: default;
-  }
-
-  .legend-chip--locked:hover {
-    background: none;
-  }
-
-  /* Matches the 55% opacity `displayCategoryColor` renders "Not yet
-     evaluated" markers at on the chart (see that function). */
+  /* Matches the 55% opacity `displayCategoryColor` renders "Not analysed
+     yet" markers at on the chart (see that function). */
   .legend-swatch--dimmed {
     opacity: 0.55;
   }
 
-  .ecg-legend-review-filter {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-1);
-    min-width: 0;
-    max-width: 100%;
-    margin-left: auto;
-  }
 </style>
