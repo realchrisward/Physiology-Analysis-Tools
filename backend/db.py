@@ -66,11 +66,33 @@ CREATE TABLE IF NOT EXISTS manual_beat_edits (
     created_at TEXT NOT NULL
 );
 
+-- created_at / updated_at (ISO, UTC) are NULL for marks saved before they
+-- were recorded.
 CREATE TABLE IF NOT EXISTS bad_data_marks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     file_id INTEGER NOT NULL REFERENCES files(id),
     start REAL NOT NULL,
-    stop REAL NOT NULL
+    stop REAL NOT NULL,
+    created_at TEXT,
+    updated_at TEXT
+);
+
+-- Arrhythmia episodes the reviewer marked: the stretch from one beat to
+-- another (a run of premature beats, a bradycardia episode, ...), noted like
+-- a rhythm annotation. The beats inside keep their own labels: not every beat
+-- of an episode is abnormal (bigeminy alternates normal and premature beats).
+-- `categories` is comma-separated like beats.reassigned_category (at least
+-- one); `uncertain` is the reviewer's "not sure" mark.
+CREATE TABLE IF NOT EXISTS arrhythmia_ranges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    start REAL NOT NULL,
+    stop REAL NOT NULL,
+    categories TEXT NOT NULL,
+    uncertain INTEGER NOT NULL DEFAULT 0,
+    note TEXT,
+    created_at TEXT,
+    updated_at TEXT
 );
 
 -- Display names the technician gave a file's channels. Keyed by path, not by
@@ -126,7 +148,20 @@ CREATE TABLE IF NOT EXISTS backup_beats (
 CREATE TABLE IF NOT EXISTS backup_bad_data_marks (
     backup_id INTEGER NOT NULL REFERENCES review_backups(id),
     start REAL NOT NULL,
-    stop REAL NOT NULL
+    stop REAL NOT NULL,
+    created_at TEXT,
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS backup_arrhythmia_ranges (
+    backup_id INTEGER NOT NULL REFERENCES review_backups(id),
+    start REAL NOT NULL,
+    stop REAL NOT NULL,
+    categories TEXT NOT NULL,
+    uncertain INTEGER NOT NULL DEFAULT 0,
+    note TEXT,
+    created_at TEXT,
+    updated_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS backup_manual_beat_edits (
@@ -139,6 +174,7 @@ CREATE TABLE IF NOT EXISTS backup_manual_beat_edits (
 
 CREATE INDEX IF NOT EXISTS idx_review_backups_path ON review_backups(path);
 CREATE INDEX IF NOT EXISTS idx_backup_beats_backup ON backup_beats(backup_id);
+CREATE INDEX IF NOT EXISTS idx_arrhythmia_ranges_file ON arrhythmia_ranges(file_id);
 """
 
 
@@ -152,7 +188,7 @@ def default_db_path() -> str:
 # Stored in the database file itself (PRAGMA user_version), so a file that is
 # deleted and recreated (Settings > reset database) is correctly seen as
 # un-initialised again, which a per-path in-process flag would not notice.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _schema_lock = threading.Lock()
 
 # How long a connection waits on another writer before "database is locked".
@@ -188,13 +224,18 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             return
         conn.executescript(SCHEMA_SQL)
         # Databases created before manual beat editing / the uncertain mark /
-        # replacing a review with a report lack these columns; CREATE TABLE IF
-        # NOT EXISTS above will not add them to an existing table.
+        # replacing a review with a report / dated bad-data marks lack these
+        # columns; CREATE TABLE IF NOT EXISTS above will not add them to an
+        # existing table.
         for table, column, definition in (
             ("beats", "manual_added_at", "TEXT"),
             ("beats", "uncertain", "INTEGER NOT NULL DEFAULT 0"),
             ("files", "source_report", "TEXT"),
             ("files", "source_report_at", "TEXT"),
+            ("bad_data_marks", "created_at", "TEXT"),
+            ("bad_data_marks", "updated_at", "TEXT"),
+            ("backup_bad_data_marks", "created_at", "TEXT"),
+            ("backup_bad_data_marks", "updated_at", "TEXT"),
         ):
             existing = {
                 row["name"] for row in conn.execute(f"PRAGMA table_info({table})")
@@ -295,6 +336,7 @@ def adopt_previous_version(
             worked = conn.execute(
                 "SELECT EXISTS(SELECT 1 FROM beats WHERE file_id=:id AND review_state != 'unreviewed') "
                 "OR EXISTS(SELECT 1 FROM bad_data_marks WHERE file_id=:id) "
+                "OR EXISTS(SELECT 1 FROM arrhythmia_ranges WHERE file_id=:id) "
                 "OR EXISTS(SELECT 1 FROM manual_beat_edits WHERE file_id=:id)",
                 {"id": current["id"]},
             ).fetchone()[0]
@@ -326,7 +368,7 @@ def review_counts(conn: sqlite3.Connection, file_id: int) -> sqlite3.Row:
     """Counts over a file's saved beats: beats, mean HR, arrhythmia beats
     (flagged and not rejected, or confirmed), flagged beats nobody has looked
     at yet (to review), reviewed flagged beats (a decision, or looked at), and
-    uncertain beats, plus bad-data marks."""
+    uncertain beats, plus bad-data marks and arrhythmia ranges."""
     return conn.execute(
         "SELECT COUNT(*) AS beats, AVG(hr) AS mean_hr, "
         "COALESCE(SUM((any_arrhythmia = 1 AND review_state != 'rejected') "
@@ -335,7 +377,8 @@ def review_counts(conn: sqlite3.Connection, file_id: int) -> sqlite3.Row:
         "COALESCE(SUM(review_state IN ('confirmed', 'rejected') "
         "OR (review_state = 'reviewed' AND any_arrhythmia = 1)), 0) AS reviewed, "
         "COALESCE(SUM(uncertain = 1), 0) AS uncertain, "
-        "(SELECT COUNT(*) FROM bad_data_marks WHERE file_id = :id) AS bad_data_marks "
+        "(SELECT COUNT(*) FROM bad_data_marks WHERE file_id = :id) AS bad_data_marks, "
+        "(SELECT COUNT(*) FROM arrhythmia_ranges WHERE file_id = :id) AS arrhythmia_ranges "
         "FROM beats WHERE file_id = :id",
         {"id": file_id},
     ).fetchone()
@@ -651,11 +694,13 @@ def add_bad_data_mark(
     conn: sqlite3.Connection, file_id: int, start: float, stop: float
 ) -> sqlite3.Row:
     """Insert a bad-data mark, auto-sorting so `start <= stop` regardless of
-    which direction the technician drag-selected."""
+    which direction the technician drag-selected, dated now."""
     lo, hi = min(start, stop), max(start, stop)
+    now = _now_iso()
     cursor = conn.execute(
-        "INSERT INTO bad_data_marks (file_id, start, stop) VALUES (?, ?, ?)",
-        (file_id, lo, hi),
+        "INSERT INTO bad_data_marks (file_id, start, stop, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (file_id, lo, hi, now, now),
     )
     conn.commit()
     return conn.execute(
@@ -667,11 +712,12 @@ def update_bad_data_mark(
     conn: sqlite3.Connection, file_id: int, mark_id: int, start: float, stop: float
 ) -> sqlite3.Row | None:
     """Move an existing mark to a new range (auto-sorted like an add),
-    scoped to `file_id`. Returns the updated row, or None if no such mark."""
+    scoped to `file_id`, dating the change. Returns the updated row, or None
+    if no such mark."""
     lo, hi = min(start, stop), max(start, stop)
     cursor = conn.execute(
-        "UPDATE bad_data_marks SET start=?, stop=? WHERE id=? AND file_id=?",
-        (lo, hi, mark_id, file_id),
+        "UPDATE bad_data_marks SET start=?, stop=?, updated_at=? WHERE id=? AND file_id=?",
+        (lo, hi, _now_iso(), mark_id, file_id),
     )
     conn.commit()
     if cursor.rowcount == 0:
@@ -679,6 +725,98 @@ def update_bad_data_mark(
     return conn.execute(
         "SELECT * FROM bad_data_marks WHERE id=?", (mark_id,)
     ).fetchone()
+
+
+def _touch_file(conn: sqlite3.Connection, file_id: int) -> None:
+    """Date the file's saved review now (the report's `review_last_saved_at`)."""
+    conn.execute("UPDATE files SET updated_at=? WHERE id=?", (_now_iso(), file_id))
+
+
+def add_arrhythmia_range(
+    conn: sqlite3.Connection,
+    file_id: int,
+    start: float,
+    stop: float,
+    categories: list[str],
+    uncertain: bool = False,
+    note: str | None = None,
+) -> sqlite3.Row:
+    """Insert an arrhythmia range (`start <= stop` whichever way it was
+    given), dated now. `categories` must be validated by the caller."""
+    lo, hi = min(start, stop), max(start, stop)
+    now = _now_iso()
+    cursor = conn.execute(
+        "INSERT INTO arrhythmia_ranges (file_id, start, stop, categories, uncertain, "
+        "note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (file_id, lo, hi, join_categories(categories), int(bool(uncertain)), note, now, now),
+    )
+    _touch_file(conn, file_id)
+    conn.commit()
+    return conn.execute(
+        "SELECT * FROM arrhythmia_ranges WHERE id=?", (cursor.lastrowid,)
+    ).fetchone()
+
+
+def update_arrhythmia_range(
+    conn: sqlite3.Connection,
+    file_id: int,
+    range_id: int,
+    *,
+    start: float | None = None,
+    stop: float | None = None,
+    categories: list[str] | None = None,
+    uncertain: bool | None = None,
+    note=_UNSET,
+) -> sqlite3.Row | None:
+    """Change an arrhythmia range of `file_id`: only the fields given (None,
+    or `note` left out, keeps a field; `note=None` clears the note). The
+    range stays `start <= stop`. Returns the updated row, or None if there is
+    no such range."""
+    row = conn.execute(
+        "SELECT * FROM arrhythmia_ranges WHERE id=? AND file_id=?", (range_id, file_id)
+    ).fetchone()
+    if row is None:
+        return None
+    new_start = row["start"] if start is None else start
+    new_stop = row["stop"] if stop is None else stop
+    lo, hi = min(new_start, new_stop), max(new_start, new_stop)
+    conn.execute(
+        "UPDATE arrhythmia_ranges SET start=?, stop=?, categories=?, uncertain=?, "
+        "note=?, updated_at=? WHERE id=?",
+        (
+            lo,
+            hi,
+            row["categories"] if categories is None else join_categories(categories),
+            row["uncertain"] if uncertain is None else int(bool(uncertain)),
+            row["note"] if note is _UNSET else note,
+            _now_iso(),
+            range_id,
+        ),
+    )
+    _touch_file(conn, file_id)
+    conn.commit()
+    return conn.execute(
+        "SELECT * FROM arrhythmia_ranges WHERE id=?", (range_id,)
+    ).fetchone()
+
+
+def delete_arrhythmia_range(conn: sqlite3.Connection, file_id: int, range_id: int) -> bool:
+    """Delete the arrhythmia range `range_id`, scoped to `file_id`."""
+    cursor = conn.execute(
+        "DELETE FROM arrhythmia_ranges WHERE id=? AND file_id=?", (range_id, file_id)
+    )
+    if cursor.rowcount:
+        _touch_file(conn, file_id)
+    conn.commit()
+    return cursor.rowcount > 0
+
+
+def list_arrhythmia_ranges(conn: sqlite3.Connection, file_id: int) -> list[sqlite3.Row]:
+    """The file's arrhythmia ranges, in time order."""
+    return conn.execute(
+        "SELECT * FROM arrhythmia_ranges WHERE file_id=? ORDER BY start, stop, id",
+        (file_id,),
+    ).fetchall()
 
 
 def insert_beat(
@@ -770,7 +908,8 @@ def delete_beat(conn: sqlite3.Connection, file_id: int, ts: float) -> bool:
 
 def delete_file_state(conn: sqlite3.Connection, file_id: int) -> None:
     """Discard everything persisted for a file — every beat, every bad-data
-    mark, and the file row itself (channel choice and settings snapshots).
+    mark and arrhythmia range, and the file row itself (channel choice and
+    settings snapshots).
 
     Backs the "start fresh" action: detection then starts from a clean slate
     rather than inheriting review decisions the technician has explicitly
@@ -779,6 +918,7 @@ def delete_file_state(conn: sqlite3.Connection, file_id: int) -> None:
     conn.execute("DELETE FROM beats WHERE file_id=?", (file_id,))
     conn.execute("DELETE FROM manual_beat_edits WHERE file_id=?", (file_id,))
     conn.execute("DELETE FROM bad_data_marks WHERE file_id=?", (file_id,))
+    conn.execute("DELETE FROM arrhythmia_ranges WHERE file_id=?", (file_id,))
     conn.execute("DELETE FROM files WHERE id=?", (file_id,))
     conn.commit()
 
@@ -1107,6 +1247,8 @@ _BEAT_COPY_COLUMNS = (
     "skipped_beat, prem_beat, abn_cluster, any_arrhythmia, other_arrhythmia, "
     "review_state, reassigned_category, manual_added_at, uncertain"
 )
+_MARK_COPY_COLUMNS = "start, stop, created_at, updated_at"
+_RANGE_COPY_COLUMNS = "start, stop, categories, uncertain, note, created_at, updated_at"
 
 
 def _now_iso() -> str:
@@ -1118,6 +1260,7 @@ def _delete_backups(conn: sqlite3.Connection, ids: list[int]) -> None:
         for table in (
             "backup_beats",
             "backup_bad_data_marks",
+            "backup_arrhythmia_ranges",
             "backup_manual_beat_edits",
         ):
             conn.execute(f"DELETE FROM {table} WHERE backup_id=?", (backup_id,))
@@ -1146,7 +1289,7 @@ def create_backup(
     days: int = BACKUP_RETENTION_DAYS,
 ) -> sqlite3.Row:
     """Copy the file's whole saved review (its `files` row, beats, bad-data
-    marks and manual edits) aside, to expire after `days`, and drop the
+    marks, arrhythmia ranges and manual edits) aside, to expire after `days`, and drop the
     oldest backups beyond MAX_BACKUPS_PER_FILE. Part of the caller's
     transaction: nothing is committed here."""
     created = datetime.now(timezone.utc)
@@ -1178,8 +1321,13 @@ def create_backup(
         (backup_id, file_id),
     )
     conn.execute(
-        "INSERT INTO backup_bad_data_marks (backup_id, start, stop) "
-        "SELECT ?, start, stop FROM bad_data_marks WHERE file_id=? ORDER BY id",
+        f"INSERT INTO backup_bad_data_marks (backup_id, {_MARK_COPY_COLUMNS}) "
+        f"SELECT ?, {_MARK_COPY_COLUMNS} FROM bad_data_marks WHERE file_id=? ORDER BY id",
+        (backup_id, file_id),
+    )
+    conn.execute(
+        f"INSERT INTO backup_arrhythmia_ranges (backup_id, {_RANGE_COPY_COLUMNS}) "
+        f"SELECT ?, {_RANGE_COPY_COLUMNS} FROM arrhythmia_ranges WHERE file_id=? ORDER BY id",
         (backup_id, file_id),
     )
     conn.execute(
@@ -1222,6 +1370,9 @@ def backup_details(conn: sqlite3.Connection, row: sqlite3.Row | None) -> dict | 
     marks = conn.execute(
         "SELECT COUNT(*) FROM backup_bad_data_marks WHERE backup_id=?", (row["id"],)
     ).fetchone()[0]
+    ranges = conn.execute(
+        "SELECT COUNT(*) FROM backup_arrhythmia_ranges WHERE backup_id=?", (row["id"],)
+    ).fetchone()[0]
     older = conn.execute(
         "SELECT COUNT(*) FROM review_backups WHERE path=? AND size=? AND mtime=? "
         "AND id < ? AND expires_at > ?",
@@ -1245,6 +1396,7 @@ def backup_details(conn: sqlite3.Connection, row: sqlite3.Row | None) -> dict | 
         "reviewed": counts["reviewed"],
         "decided": counts["decided"],
         "bad_data_marks": marks,
+        "arrhythmia_ranges": ranges,
         "channel": row["channel"],
         "source_report": row["source_report"],
         "older_backups": older,
@@ -1274,19 +1426,20 @@ def list_backups(
 
 
 def has_saved_review(conn: sqlite3.Connection, file_id: int) -> bool:
-    """Whether the file has any beats or bad-data marks saved."""
+    """Whether the file has any beats, bad-data marks or arrhythmia ranges saved."""
     return any(
         conn.execute(f"SELECT 1 FROM {table} WHERE file_id=? LIMIT 1", (file_id,)).fetchone()
-        for table in ("beats", "bad_data_marks")
+        for table in ("beats", "bad_data_marks", "arrhythmia_ranges")
     )
 
 
 def clear_file_rows(conn: sqlite3.Connection, file_id: int) -> None:
-    """Delete the file's beats, manual edits and bad-data marks, keeping its
-    `files` row. Part of the caller's transaction."""
+    """Delete the file's beats, manual edits, bad-data marks and arrhythmia
+    ranges, keeping its `files` row. Part of the caller's transaction."""
     conn.execute("DELETE FROM beats WHERE file_id=?", (file_id,))
     conn.execute("DELETE FROM manual_beat_edits WHERE file_id=?", (file_id,))
     conn.execute("DELETE FROM bad_data_marks WHERE file_id=?", (file_id,))
+    conn.execute("DELETE FROM arrhythmia_ranges WHERE file_id=?", (file_id,))
 
 
 RESTORED_FROM_BACKUP = "(restored an earlier review)"
@@ -1351,9 +1504,15 @@ def restore_backup(
             (file_id, backup["id"]),
         )
         conn.execute(
-            "INSERT INTO bad_data_marks (file_id, start, stop) "
-            "SELECT ?, start, stop FROM backup_bad_data_marks WHERE backup_id=? "
+            f"INSERT INTO bad_data_marks (file_id, {_MARK_COPY_COLUMNS}) "
+            f"SELECT ?, {_MARK_COPY_COLUMNS} FROM backup_bad_data_marks WHERE backup_id=? "
             "ORDER BY rowid",
+            (file_id, backup["id"]),
+        )
+        conn.execute(
+            f"INSERT INTO arrhythmia_ranges (file_id, {_RANGE_COPY_COLUMNS}) "
+            f"SELECT ?, {_RANGE_COPY_COLUMNS} FROM backup_arrhythmia_ranges "
+            "WHERE backup_id=? ORDER BY rowid",
             (file_id, backup["id"]),
         )
         conn.execute(

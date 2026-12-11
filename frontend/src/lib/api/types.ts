@@ -180,6 +180,7 @@ export interface PreviousVersionInfo {
   reviewed: number
   decided: number
   bad_data_marks: number
+  arrhythmia_ranges?: number
   channel: string | null
 }
 
@@ -228,6 +229,36 @@ export interface BadDataMark {
   id: number
   start: number
   stop: number
+  // When it was marked and last changed (ISO, UTC); absent for marks saved
+  // before that was recorded.
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+// An arrhythmia episode the reviewer marked, from one beat (`start`) to
+// another (`stop`). The beats inside keep their own labels: a range notes the
+// rhythm over that time (a run, bigeminy, a bradycardia episode...).
+export interface ArrhythmiaRange {
+  id: number
+  start: number
+  stop: number
+  // At least one reassignable category.
+  categories: string[]
+  uncertain: boolean
+  note: string | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface ArrhythmiaRangeResult {
+  status: string
+  range?: ArrhythmiaRange | null
+  error?: string | null
+}
+
+export interface ArrhythmiaRangeDeleteResult {
+  status: string
+  error?: string | null
 }
 
 // A saved review copied aside before a report replaced it; restorable until
@@ -257,6 +288,7 @@ export interface ReviewBackupInfo {
   // Arrhythmia or Not arrhythmia decisions.
   decided: number
   bad_data_marks: number
+  arrhythmia_ranges?: number
   channel: string | null
   // The report that review itself came from, if it did.
   source_report: string | null
@@ -270,6 +302,7 @@ export interface FileStateResult {
   channel: string | null
   beats: PersistedBeat[]
   bad_data_marks: BadDataMark[]
+  arrhythmia_ranges?: ArrhythmiaRange[]
   beat_settings: BeatSettingsModel | null
   arrhythmia_settings: ArrhythmiaSettingsModel | null
   // The report the saved review was taken from, and when (ISO, UTC).
@@ -291,6 +324,7 @@ export interface FileStateSummaryResult {
   beats: number
   reviewed: number
   bad_data_marks: number
+  arrhythmia_ranges?: number
   // Arrhythmia or Not arrhythmia decisions.
   decided: number
   source_report: string | null
@@ -319,6 +353,7 @@ export interface FileSummary {
   reviewed: number
   uncertain: number
   bad_data_marks: number
+  arrhythmia_ranges?: number
   last_saved_at: string | null
   source_report: string | null
   channel_labels: Record<string, string>
@@ -494,6 +529,7 @@ export interface ReportSummary {
   settings: Record<string, string>
   settings_differences: ReportSettingDifference[]
   bad_data_marks: { start: number; stop: number }[]
+  arrhythmia_ranges?: { start: number; stop: number; categories: string[] }[]
   skipped_rows: number
   warnings: string[]
 }
@@ -540,6 +576,7 @@ export interface ReportApplyResult {
   beats?: number
   reviewed?: number
   bad_data_marks?: number
+  arrhythmia_ranges?: number
   // Report beats left out because they lie outside the recording.
   skipped_outside?: number
   mean_hr?: number | null

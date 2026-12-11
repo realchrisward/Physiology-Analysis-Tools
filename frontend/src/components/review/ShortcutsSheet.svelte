@@ -30,9 +30,10 @@
       items: [
         { keys: ['F'], action: 'Full screen on or off' },
         { keys: ['B'], action: 'Mark bad data (drag across the graph)' },
+        { keys: ['E'], action: 'Mark an arrhythmia range (drag across it, or click its first and last beat)' },
         { keys: ['A'], action: 'Add a beat (click where it is)' },
         { keys: ['Enter'], action: 'Place the beat being added' },
-        { keys: ['Delete'], action: 'Remove the selected bad-data range' },
+        { keys: ['Delete'], action: 'Remove the selected bad-data range or arrhythmia range' },
         { keys: ['Esc'], action: 'Leave the current mode, or full screen' },
       ],
     },

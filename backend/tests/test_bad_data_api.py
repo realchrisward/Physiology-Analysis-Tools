@@ -107,9 +107,12 @@ def test_update_mark_moves_range_and_auto_sorts(tmp_path, example_txt_file):
 
     result = response.json()
     assert result["status"] == "ok"
-    assert result["mark"] == {"id": mark["id"], "start": 0.9, "stop": 1.2}
+    span = lambda m: {k: m[k] for k in ("id", "start", "stop")}
+    assert span(result["mark"]) == {"id": mark["id"], "start": 0.9, "stop": 1.2}
     state = client.get("/files/state", params={"path": example_txt_file}).json()
-    assert state["bad_data_marks"] == [{"id": mark["id"], "start": 0.9, "stop": 1.2}]
+    assert [span(m) for m in state["bad_data_marks"]] == [
+        {"id": mark["id"], "start": 0.9, "stop": 1.2}
+    ]
 
 
 def test_update_unknown_mark_is_an_error(tmp_path, example_txt_file):

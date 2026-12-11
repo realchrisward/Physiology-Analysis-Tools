@@ -225,6 +225,29 @@ class BadDataMark(BaseModel):
     id: int
     start: float
     stop: float
+    # When it was marked and last changed (ISO, UTC); None for marks saved
+    # before that was recorded.
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+# A range note longer than this is refused.
+ARRHYTHMIA_RANGE_NOTE_MAX_LENGTH = 2000
+
+
+class ArrhythmiaRange(BaseModel):
+    """An arrhythmia episode the reviewer marked, from one beat (`start`) to
+    another (`stop`). The beats inside keep their own labels."""
+
+    id: int
+    start: float
+    stop: float
+    # At least one of the reassignable categories, in the usual order.
+    categories: list[str] = []
+    uncertain: bool = False
+    note: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
 
 
 class ReviewBackupInfo(BaseModel):
@@ -253,6 +276,7 @@ class ReviewBackupInfo(BaseModel):
     # Confirmed (Arrhythmia) or rejected (Not arrhythmia).
     decided: int = 0
     bad_data_marks: int = 0
+    arrhythmia_ranges: int = 0
     channel: str | None = None
     # The report that review itself came from, if it did.
     source_report: str | None = None
@@ -270,6 +294,7 @@ class PreviousVersionInfo(BaseModel):
     reviewed: int = 0
     decided: int = 0
     bad_data_marks: int = 0
+    arrhythmia_ranges: int = 0
     channel: str | None = None
 
 
@@ -279,6 +304,7 @@ class FileStateResult(BaseModel):
     channel: str | None = None
     beats: list[PersistedBeat] = []
     bad_data_marks: list[BadDataMark] = []
+    arrhythmia_ranges: list[ArrhythmiaRange] = []
     beat_settings: BeatSettingsModel | None = None
     arrhythmia_settings: ArrhythmiaSettingsModel | None = None
     # The report the saved review was taken from, if it was ("Replace my
@@ -303,6 +329,7 @@ class FileStateSummaryResult(BaseModel):
     beats: int = 0
     reviewed: int = 0
     bad_data_marks: int = 0
+    arrhythmia_ranges: int = 0
     # Confirmed (Arrhythmia) or rejected (Not arrhythmia).
     decided: int = 0
     source_report: str | None = None
@@ -336,6 +363,7 @@ class FileSummary(BaseModel):
     reviewed: int = 0
     uncertain: int = 0
     bad_data_marks: int = 0
+    arrhythmia_ranges: int = 0
     last_saved_at: str | None = None
     source_report: str | None = None
     # {channel: display name} for channels the technician renamed.
@@ -426,6 +454,43 @@ class BadDataDeleteRequest(BaseModel):
 
 
 class BadDataDeleteResult(BaseModel):
+    status: str
+    error: str | None = None
+
+
+class ArrhythmiaRangeAddRequest(BaseModel):
+    path: str
+    start: float
+    stop: float
+    categories: list[str]
+    uncertain: bool = False
+    note: str | None = None
+
+
+class ArrhythmiaRangeUpdateRequest(BaseModel):
+    """Only the fields sent change; `note: null` clears the note."""
+
+    path: str
+    id: int
+    start: float | None = None
+    stop: float | None = None
+    categories: list[str] | None = None
+    uncertain: bool | None = None
+    note: str | None = None
+
+
+class ArrhythmiaRangeResult(BaseModel):
+    status: str
+    range: ArrhythmiaRange | None = None
+    error: str | None = None
+
+
+class ArrhythmiaRangeDeleteRequest(BaseModel):
+    path: str
+    id: int
+
+
+class ArrhythmiaRangeDeleteResult(BaseModel):
     status: str
     error: str | None = None
 
@@ -627,6 +692,18 @@ class ReportSettingDifference(BaseModel):
 class ReportBadDataRange(BaseModel):
     start: float
     stop: float
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class ReportArrhythmiaRange(BaseModel):
+    start: float
+    stop: float
+    categories: list[str] = []
+    uncertain: bool = False
+    note: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
 
 
 class ReportSummary(BaseModel):
@@ -648,6 +725,7 @@ class ReportSummary(BaseModel):
     # Detection settings where the report differs from the current ones.
     settings_differences: list[ReportSettingDifference] = []
     bad_data_marks: list[ReportBadDataRange] = []
+    arrhythmia_ranges: list[ReportArrhythmiaRange] = []
     # Rows dropped (blank/unreadable ts or label), duplicate ts, etc.
     skipped_rows: int = 0
     warnings: list[str] = []
@@ -733,6 +811,7 @@ class ReportApplyResult(BaseModel):
     beats: int = 0
     reviewed: int = 0
     bad_data_marks: int = 0
+    arrhythmia_ranges: int = 0
     # Report beats left out because they lie outside the recording.
     skipped_outside: int = 0
     mean_hr: float | None = None

@@ -68,11 +68,18 @@
     return `${n.toLocaleString()} ${n === 1 ? one : many}`
   }
 
-  function holds(counts: { beats: number; reviewed: number; decided: number; bad_data_marks: number }): string {
+  function holds(counts: {
+    beats: number
+    reviewed: number
+    decided: number
+    bad_data_marks: number
+    arrhythmia_ranges?: number
+  }): string {
     return [
       plural(counts.beats, 'beat'),
       `${counts.reviewed.toLocaleString()} reviewed (${counts.decided.toLocaleString()} with a decision)`,
       plural(counts.bad_data_marks, 'bad-data range'),
+      ...(counts.arrhythmia_ranges ? [plural(counts.arrhythmia_ranges, 'arrhythmia range')] : []),
     ].join(' · ')
   }
 

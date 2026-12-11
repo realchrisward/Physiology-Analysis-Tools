@@ -82,7 +82,7 @@
   let decisions = $derived(summary ? (summary.counts['2'] ?? 0) + (summary.counts['-1'] ?? 0) : 0)
   // Anything saved (beats, or bad-data marks drawn before any beat was saved)
   // is something replacing would lose, so it gets the backup choice.
-  let hasSaved = $derived(saved?.status === 'ok' && saved.found && (saved.beats > 0 || saved.bad_data_marks > 0))
+  let hasSaved = $derived(saved?.status === 'ok' && saved.found && (saved.beats > 0 || saved.bad_data_marks > 0 || (saved.arrhythmia_ranges ?? 0) > 0))
   // Until it is known what is saved, replacing could lose it without a backup.
   let savedKnown = $derived(saved?.status === 'ok')
 
@@ -229,6 +229,9 @@
         {#if summary.bad_data_marks.length > 0}
           <span class="fact"><strong>{summary.bad_data_marks.length}</strong> bad-data ranges</span>
         {/if}
+        {#if (summary.arrhythmia_ranges?.length ?? 0) > 0}
+          <span class="fact"><strong>{summary.arrhythmia_ranges?.length}</strong> arrhythmia ranges</span>
+        {/if}
         {#if match}
           <span class="fact" class:fact-warn={match.low} data-testid="report-use-match">
             <strong>{match.percent}%</strong> match beats detected here
@@ -328,6 +331,11 @@
                 <th scope="row">Bad-data ranges</th>
                 <td>{hasSaved && saved ? saved.bad_data_marks : '—'}</td>
                 <td><strong>{summary.bad_data_marks.length}</strong></td>
+              </tr>
+              <tr>
+                <th scope="row" title="Arrhythmia episodes marked from one beat to another">Arrhythmia ranges</th>
+                <td>{hasSaved && saved ? (saved.arrhythmia_ranges ?? 0) : '—'}</td>
+                <td><strong>{summary.arrhythmia_ranges?.length ?? 0}</strong></td>
               </tr>
               <tr>
                 <th scope="row">Comes from</th>

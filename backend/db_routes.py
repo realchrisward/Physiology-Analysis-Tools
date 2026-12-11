@@ -1,5 +1,6 @@
 import importlib.metadata
 import json
+import math
 import os
 from datetime import datetime, timezone
 
@@ -16,6 +17,13 @@ from backend import recording_settings
 from backend import beat_editing, categories, db
 from backend.locks import bump_beat_epoch, path_lock
 from backend.models import (
+    ARRHYTHMIA_RANGE_NOTE_MAX_LENGTH,
+    ArrhythmiaRange,
+    ArrhythmiaRangeAddRequest,
+    ArrhythmiaRangeDeleteRequest,
+    ArrhythmiaRangeDeleteResult,
+    ArrhythmiaRangeResult,
+    ArrhythmiaRangeUpdateRequest,
     ArrhythmiaSettingsModel,
     BadDataAddRequest,
     BadDataAddResult,
@@ -57,6 +65,60 @@ from backend.models import (
 router = APIRouter(prefix="/files", tags=["persistence"])
 
 REASSIGNABLE_CATEGORIES = set(categories.REASSIGNABLE_CATEGORIES)
+
+
+def _mark_model(row) -> BadDataMark:
+    return BadDataMark(
+        id=row["id"],
+        start=row["start"],
+        stop=row["stop"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _range_model(row) -> ArrhythmiaRange:
+    return ArrhythmiaRange(
+        id=row["id"],
+        start=row["start"],
+        stop=row["stop"],
+        categories=db.parse_categories(row["categories"]),
+        uncertain=bool(row["uncertain"]),
+        note=row["note"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _range_categories(names: list[str]) -> list[str]:
+    """A range's categories, validated (ValueError: an unknown one, or none)."""
+    unknown = [name for name in names if name not in REASSIGNABLE_CATEGORIES]
+    if unknown:
+        raise ValueError(f"Unknown category: {unknown[0]}")
+    chosen = db.parse_categories(",".join(names))
+    if not chosen:
+        raise ValueError("Choose at least one category for the range.")
+    return chosen
+
+
+def _range_note(note: str | None) -> str | None:
+    """A range's note, trimmed (None when blank; ValueError when too long)."""
+    if note is None:
+        return None
+    note = note.strip()
+    if len(note) > ARRHYTHMIA_RANGE_NOTE_MAX_LENGTH:
+        raise ValueError(
+            f"The note is longer than {ARRHYTHMIA_RANGE_NOTE_MAX_LENGTH} characters."
+        )
+    return note or None
+
+
+def _range_span(start: float, stop: float) -> None:
+    """ValueError unless start and stop are times apart (a range spans beats)."""
+    if not (math.isfinite(start) and math.isfinite(stop)):
+        raise ValueError("A range needs a finite start and end.")
+    if start == stop:
+        raise ValueError("A range must span at least two beats.")
 
 
 def _json_or_none(raw: str | None):
@@ -166,11 +228,10 @@ def get_file_state(path: str, request: Request) -> FileStateResult:
             "SELECT * FROM bad_data_marks WHERE file_id=? ORDER BY id",
             (row["id"],),
         ).fetchall()
-        bad_data_marks = [
-            BadDataMark(
-                id=mark_row["id"], start=mark_row["start"], stop=mark_row["stop"]
-            )
-            for mark_row in mark_rows
+        bad_data_marks = [_mark_model(mark_row) for mark_row in mark_rows]
+        arrhythmia_ranges = [
+            _range_model(range_row)
+            for range_row in db.list_arrhythmia_ranges(conn, row["id"])
         ]
 
         beat_settings = (
@@ -191,6 +252,7 @@ def get_file_state(path: str, request: Request) -> FileStateResult:
             channel=row["channel"],
             beats=beats,
             bad_data_marks=bad_data_marks,
+            arrhythmia_ranges=arrhythmia_ranges,
             beat_settings=beat_settings,
             arrhythmia_settings=arrhythmia_settings,
             source_report=row["source_report"],
@@ -261,6 +323,7 @@ def _previous_version(conn, row) -> PreviousVersionInfo | None:
         reviewed=reviewed,
         decided=decided,
         bad_data_marks=counts["bad_data_marks"],
+        arrhythmia_ranges=counts["arrhythmia_ranges"],
         channel=row["channel"],
     )
 
@@ -316,6 +379,9 @@ def get_file_state_summary(path: str, request: Request) -> FileStateSummaryResul
         marks = conn.execute(
             "SELECT COUNT(*) FROM bad_data_marks WHERE file_id=?", (row["id"],)
         ).fetchone()[0]
+        ranges = conn.execute(
+            "SELECT COUNT(*) FROM arrhythmia_ranges WHERE file_id=?", (row["id"],)
+        ).fetchone()[0]
         return FileStateSummaryResult(
             status="ok",
             found=True,
@@ -324,6 +390,7 @@ def get_file_state_summary(path: str, request: Request) -> FileStateSummaryResul
             reviewed=counts["reviewed"],
             decided=counts["decided"],
             bad_data_marks=marks,
+            arrhythmia_ranges=ranges,
             source_report=row["source_report"],
             source_report_at=row["source_report_at"],
             backup=backup,
@@ -365,6 +432,7 @@ def _file_summary(conn, path: str, labels: dict[str, str]) -> FileSummary:
     summary.reviewed = counts["reviewed"]
     summary.uncertain = counts["uncertain"]
     summary.bad_data_marks = counts["bad_data_marks"]
+    summary.arrhythmia_ranges = counts["arrhythmia_ranges"]
     summary.last_saved_at = row["updated_at"]
     summary.source_report = row["source_report"]
     return summary
@@ -949,10 +1017,7 @@ def add_bad_data(payload: BadDataAddRequest, request: Request) -> BadDataAddResu
             conn, payload.path, imported.size, imported.modified_time
         )
         row = db.add_bad_data_mark(conn, file_id, payload.start, payload.stop)
-        return BadDataAddResult(
-            status="ok",
-            mark=BadDataMark(id=row["id"], start=row["start"], stop=row["stop"]),
-        )
+        return BadDataAddResult(status="ok", mark=_mark_model(row))
     except Exception as e:
         return BadDataAddResult(status="error", error=str(e))
     finally:
@@ -987,10 +1052,7 @@ def update_bad_data(
                 status="error", error="No bad-data mark with this id"
             )
 
-        return BadDataUpdateResult(
-            status="ok",
-            mark=BadDataMark(id=row["id"], start=row["start"], stop=row["stop"]),
-        )
+        return BadDataUpdateResult(status="ok", mark=_mark_model(row))
     except Exception as e:
         return BadDataUpdateResult(status="error", error=str(e))
     finally:
@@ -1026,6 +1088,136 @@ def delete_bad_data(
         return BadDataDeleteResult(status="ok")
     except Exception as e:
         return BadDataDeleteResult(status="error", error=str(e))
+    finally:
+        conn.close()
+
+
+@router.post("/arrhythmia-ranges", response_model=ArrhythmiaRangeResult)
+def add_arrhythmia_range(
+    payload: ArrhythmiaRangeAddRequest, request: Request
+) -> ArrhythmiaRangeResult:
+    """Mark an arrhythmia episode from one beat to another. The beats inside
+    are not changed: the range is a note about the rhythm over that time."""
+    imported = request.app.state.imported_files.get(payload.path)
+    if imported is None or imported.status != "ok":
+        return ArrhythmiaRangeResult(
+            status="error", error=f"File not imported: {payload.path}"
+        )
+    try:
+        _range_span(payload.start, payload.stop)
+        chosen = _range_categories(payload.categories)
+        note = _range_note(payload.note)
+    except ValueError as e:
+        return ArrhythmiaRangeResult(status="error", error=str(e))
+
+    conn = db.connect(request.app.state.db_path)
+    try:
+        file_id = db.upsert_file(
+            conn, payload.path, imported.size, imported.modified_time
+        )
+        row = db.add_arrhythmia_range(
+            conn, file_id, payload.start, payload.stop, chosen, payload.uncertain, note
+        )
+        return ArrhythmiaRangeResult(status="ok", range=_range_model(row))
+    except Exception as e:
+        return ArrhythmiaRangeResult(status="error", error=str(e))
+    finally:
+        conn.close()
+
+
+@router.patch("/arrhythmia-ranges", response_model=ArrhythmiaRangeResult)
+def update_arrhythmia_range(
+    payload: ArrhythmiaRangeUpdateRequest, request: Request
+) -> ArrhythmiaRangeResult:
+    """Change an arrhythmia range: only the fields sent change."""
+    imported = request.app.state.imported_files.get(payload.path)
+    if imported is None or imported.status != "ok":
+        return ArrhythmiaRangeResult(
+            status="error", error=f"File not imported: {payload.path}"
+        )
+    sent = payload.model_fields_set
+    try:
+        chosen = (
+            _range_categories(payload.categories)
+            if payload.categories is not None
+            else None
+        )
+        note_change = {"note": _range_note(payload.note)} if "note" in sent else {}
+        for value in (payload.start, payload.stop):
+            if value is not None and not math.isfinite(value):
+                raise ValueError("A range needs a finite start and end.")
+    except ValueError as e:
+        return ArrhythmiaRangeResult(status="error", error=str(e))
+
+    conn = db.connect(request.app.state.db_path)
+    try:
+        file_row = db.get_file_row(
+            conn, payload.path, imported.size, imported.modified_time
+        )
+        if file_row is None:
+            return ArrhythmiaRangeResult(
+                status="error", error="No persisted data for this file"
+            )
+        if payload.start is not None or payload.stop is not None:
+            current = conn.execute(
+                "SELECT start, stop FROM arrhythmia_ranges WHERE id=? AND file_id=?",
+                (payload.id, file_row["id"]),
+            ).fetchone()
+            if current is not None:
+                try:
+                    _range_span(
+                        current["start"] if payload.start is None else payload.start,
+                        current["stop"] if payload.stop is None else payload.stop,
+                    )
+                except ValueError as e:
+                    return ArrhythmiaRangeResult(status="error", error=str(e))
+        row = db.update_arrhythmia_range(
+            conn,
+            file_row["id"],
+            payload.id,
+            start=payload.start,
+            stop=payload.stop,
+            categories=chosen,
+            uncertain=payload.uncertain,
+            **note_change,
+        )
+        if row is None:
+            return ArrhythmiaRangeResult(
+                status="error", error="No arrhythmia range with this id"
+            )
+        return ArrhythmiaRangeResult(status="ok", range=_range_model(row))
+    except Exception as e:
+        return ArrhythmiaRangeResult(status="error", error=str(e))
+    finally:
+        conn.close()
+
+
+@router.delete("/arrhythmia-ranges", response_model=ArrhythmiaRangeDeleteResult)
+def delete_arrhythmia_range(
+    payload: ArrhythmiaRangeDeleteRequest, request: Request
+) -> ArrhythmiaRangeDeleteResult:
+    imported = request.app.state.imported_files.get(payload.path)
+    if imported is None or imported.status != "ok":
+        return ArrhythmiaRangeDeleteResult(
+            status="error", error=f"File not imported: {payload.path}"
+        )
+
+    conn = db.connect(request.app.state.db_path)
+    try:
+        file_row = db.get_file_row(
+            conn, payload.path, imported.size, imported.modified_time
+        )
+        if file_row is None:
+            return ArrhythmiaRangeDeleteResult(
+                status="error", error="No persisted data for this file"
+            )
+        if not db.delete_arrhythmia_range(conn, file_row["id"], payload.id):
+            return ArrhythmiaRangeDeleteResult(
+                status="error", error="No arrhythmia range with this id"
+            )
+        return ArrhythmiaRangeDeleteResult(status="ok")
+    except Exception as e:
+        return ArrhythmiaRangeDeleteResult(status="error", error=str(e))
     finally:
         conn.close()
 
@@ -1111,6 +1303,8 @@ def _original_beats_layout(beats_df: pd.DataFrame) -> pd.DataFrame:
             )
     for column in _REVIEW_COLUMNS:
         out[column] = beats_df[column]
+    if "arrhythmia_range" in beats_df.columns:
+        out["arrhythmia_range"] = beats_df["arrhythmia_range"]
     return out
 
 
@@ -1138,6 +1332,72 @@ def _finite(value, digits: int):
 def _local_iso(moment: datetime) -> str:
     """ISO 8601 in the machine's local time, with its UTC offset."""
     return moment.astimezone().isoformat(timespec="seconds")
+
+
+def _local_or_blank(text: str | None) -> str | None:
+    """A saved ISO (UTC) time in the machine's local time, or None."""
+    if not text:
+        return None
+    return _or_blank(lambda: _local_iso(datetime.fromisoformat(text)))
+
+
+def _range_numbers(ts: pd.Series, ranges_df: pd.DataFrame) -> list:
+    """Per beat, the number of the arrhythmia range it lies in (start <= ts
+    <= stop): an int, text like "2, 3" when ranges overlap, None for none."""
+    out: list = [None] * len(ts)
+    if ranges_df.empty or ts.empty:
+        return out
+    values = ts.to_numpy(dtype=float)
+    for number, start, stop in zip(
+        ranges_df["range"], ranges_df["start"], ranges_df["stop"]
+    ):
+        lo = int(np.searchsorted(values, start, side="left"))
+        hi = int(np.searchsorted(values, stop, side="right"))
+        for i in range(lo, hi):
+            out[i] = int(number) if out[i] is None else f"{out[i]}, {int(number)}"
+    return out
+
+
+def _ranges_sheet(range_rows, ts: pd.Series) -> pd.DataFrame:
+    """The report's `arrhythmia_ranges` sheet: one row per range, numbered in
+    time order (the beats sheet's `arrhythmia_range` refers to the number)."""
+    values = ts.to_numpy(dtype=float)
+    rows = []
+    for number, row in enumerate(range_rows, start=1):
+        start, stop = float(row["start"]), float(row["stop"])
+        beats = int(
+            np.searchsorted(values, stop, side="right")
+            - np.searchsorted(values, start, side="left")
+        )
+        rows.append(
+            (
+                number,
+                start,
+                stop,
+                round(stop - start, 6),
+                beats,
+                ",".join(db.parse_categories(row["categories"])),
+                int(bool(row["uncertain"])),
+                row["note"],
+                _local_or_blank(row["created_at"]),
+                _local_or_blank(row["updated_at"]),
+            )
+        )
+    return pd.DataFrame(
+        rows,
+        columns=[
+            "range",
+            "start",
+            "stop",
+            "duration_s",
+            "beats",
+            "categories",
+            "uncertain",
+            "note",
+            "created_at",
+            "updated_at",
+        ],
+    )
 
 
 def _marked_seconds(bad_data_df: pd.DataFrame) -> float:
@@ -1171,6 +1431,7 @@ def _report_metadata(
     file_row,
     beats_df: pd.DataFrame,
     bad_data_df: pd.DataFrame,
+    ranges_df: pd.DataFrame,
 ) -> pd.DataFrame:
     """The report's `metadata` sheet: one row per fact about the recording and
     the review, as `field` / `value`. A value that cannot be worked out is
@@ -1225,6 +1486,15 @@ def _report_metadata(
             "bad_data_seconds",
             _or_blank(lambda: _finite(_marked_seconds(bad_data_df), 3)),
         ),
+        ("arrhythmia_ranges", len(ranges_df)),
+        (
+            "arrhythmia_range_seconds",
+            _or_blank(lambda: _finite(_marked_seconds(ranges_df), 3)),
+        ),
+        (
+            "beats_in_arrhythmia_ranges",
+            _or_blank(lambda: int(beats_df["arrhythmia_range"].notna().sum())),
+        ),
         (
             "review_last_saved_at",
             _or_blank(
@@ -1250,6 +1520,13 @@ def _report_metadata(
         (
             "uncertain_legend",
             "1 = reviewer marked unsure; the beat is still confirmed or rejected",
+        ),
+        (
+            "arrhythmia_ranges_legend",
+            "episodes the reviewer marked from one beat to another (start and "
+            "stop are those beats' ts), with their categories, an unsure mark "
+            "(uncertain 1) and a note; the beats sheet's arrhythmia_range gives "
+            "the range a beat lies in. Beats keep their own labels inside a range",
         ),
     ]
     return pd.DataFrame(rows, columns=["field", "value"])
@@ -1287,13 +1564,26 @@ def generate_report(payload: ReportRequest, request: Request) -> ReportResult:
         beats_df["annot_any_arrhythmia"] = _annot_labels(beats_df)
 
         mark_rows = conn.execute(
-            "SELECT start, stop FROM bad_data_marks WHERE file_id=? ORDER BY id",
+            "SELECT start, stop, created_at, updated_at FROM bad_data_marks "
+            "WHERE file_id=? ORDER BY id",
             (file_row["id"],),
         ).fetchall()
         bad_data_df = pd.DataFrame(
-            [(row["start"], row["stop"]) for row in mark_rows],
-            columns=["start", "stop"],
+            [
+                (
+                    row["start"],
+                    row["stop"],
+                    _local_or_blank(row["created_at"]),
+                    _local_or_blank(row["updated_at"]),
+                )
+                for row in mark_rows
+            ],
+            columns=["start", "stop", "created_at", "updated_at"],
         )
+        ranges_df = _ranges_sheet(
+            db.list_arrhythmia_ranges(conn, file_row["id"]), beats_df["ts"]
+        )
+        beats_df["arrhythmia_range"] = _range_numbers(beats_df["ts"], ranges_df)
 
         settings_df = pd.DataFrame(
             {
@@ -1309,7 +1599,7 @@ def generate_report(payload: ReportRequest, request: Request) -> ReportResult:
         )
 
         metadata_df = _report_metadata(
-            request, payload.path, imported, file_row, beats_df, bad_data_df
+            request, payload.path, imported, file_row, beats_df, bad_data_df, ranges_df
         )
 
         # The technician's chosen filename wins as-is; only defensively
@@ -1325,6 +1615,7 @@ def generate_report(payload: ReportRequest, request: Request) -> ReportResult:
                 writer, sheet_name="beats", index=False
             )
             bad_data_df.to_excel(writer, sheet_name="bad_data_marks", index=False)
+            ranges_df.to_excel(writer, sheet_name="arrhythmia_ranges", index=False)
             settings_df.to_excel(writer, sheet_name="settings", index=False)
             metadata_df.to_excel(writer, sheet_name="metadata", index=False)
             writer.close()

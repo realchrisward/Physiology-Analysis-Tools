@@ -190,6 +190,7 @@ export interface ReplaceNotice {
   beats: number
   reviewed: number
   badDataMarks: number
+  arrhythmiaRanges: number
   skippedOutside: number
   // The backup kept of the review it replaced, if one was.
   backup: ReviewBackupInfo | null
@@ -570,6 +571,7 @@ export async function replaceWithReport(
     beats: result.beats ?? 0,
     reviewed: result.reviewed ?? 0,
     badDataMarks: result.bad_data_marks ?? 0,
+    arrhythmiaRanges: result.arrhythmia_ranges ?? 0,
     skippedOutside: result.skipped_outside ?? 0,
     backup: result.backup ?? null,
   }

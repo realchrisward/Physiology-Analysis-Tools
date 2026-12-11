@@ -320,7 +320,16 @@
   import { FLAG_KIND_COLOR_VAR, FLAG_KIND_LABEL, FLAG_KIND_SOFT_VAR, FLAG_KIND_TITLE, formatPrediction } from '../../lib/flags'
   import { shouldIgnoreShortcut } from '../../lib/shortcuts'
   import Icon from '../shared/Icon.svelte'
-  import type { BadDataMark, FlagKind, ReportBeat, ReportFilter, ReportLabel } from '../../lib/api/types'
+  import type {
+    ArrhythmiaRange,
+    BadDataMark,
+    FlagKind,
+    ReportBeat,
+    ReportFilter,
+    ReportLabel,
+  } from '../../lib/api/types'
+  import { formatDuration, formatEditTime } from '../../lib/format'
+  import { changedAfter, countBeatsIn, rangeCategoryText, snapSpanToBeats } from '../../lib/arrhythmiaRanges'
   import {
     REPORT_AGREEMENT_TEXT,
     REPORT_FILTERS,
@@ -388,6 +397,13 @@
     onReportNavigate,
     onBeatAdded,
     beforeBeatChange = () => true,
+    arrhythmiaRanges = [],
+    selectedRangeId = null,
+    rangeDraft = null,
+    onRangeDraft,
+    onRangeSelect,
+    onRangeResize,
+    onRangeDelete,
   }: {
     path: string
     channel: string
@@ -505,6 +521,19 @@
     // once, so ordinary navigation keeps its timing. Plain view moves (pan,
     // zoom, paging) never ask: the selection stays where it is.
     beforeBeatChange?: () => boolean | Promise<boolean>
+    // Arrhythmia ranges (episodes marked from one beat to another), the one
+    // being edited and a new one not saved yet: all the parent's. The graph
+    // draws them, and in range mode (E) proposes new ones (`onRangeDraft`,
+    // snapped to beats), selects them (`onRangeSelect`, null for none) and
+    // moves the selected one's edges to other beats (`onRangeResize`).
+    arrhythmiaRanges?: ArrhythmiaRange[]
+    selectedRangeId?: number | null
+    rangeDraft?: { start: number; stop: number } | null
+    onRangeDraft?: (span: { start: number; stop: number }) => void
+    onRangeSelect?: (id: number | null) => void
+    onRangeResize?: (id: number, start: number, stop: number) => void
+    // Delete (the key) on the selected range.
+    onRangeDelete?: (id: number) => void
   } = $props()
 
   const DEBOUNCE_MS = 150
@@ -545,6 +574,13 @@
   // How close (px) a press must be to the selected bad-data range's edge to
   // grab that edge and resize the range rather than draw a new one.
   const MARK_EDGE_HIT_PX = 8
+  // Height of the labelled band along the bottom of an arrhythmia range; a
+  // click on it opens the range, in any mode.
+  const RANGE_BAND_PX = 16
+  // How long the cursor rests on a range or bad-data mark before its details
+  // show, so they don't flicker up while the mouse just passes over.
+  const REGION_TIP_DELAY_MS = 350
+  const REGION_TIP_WIDTH_PX = 260
   // Width of the view the graph zooms to around a beat being added, so the
   // technician can judge (and correct) the suggested position.
   const ADD_BEAT_ZOOM_SECONDS = 1
@@ -873,13 +909,23 @@
   let overlayPos: { left: number; top: number } | null = $state(null)
   let overlayDismissedFor: number | null = $state(null)
 
+  // The range being edited, if a saved one is.
+  let selectedRange: ArrhythmiaRange | null = $derived(
+    selectedRangeId === null ? null : (arrhythmiaRanges.find((r) => r.id === selectedRangeId) ?? null),
+  )
+  // The popover shows the range editor while a range is being edited, beside
+  // its last beat; otherwise the selected beat's details, beside it.
+  let overlayForRange = $derived(rangeDraft !== null || selectedRange !== null)
+  let overlayAnchorTs: number | null = $derived(rangeDraft?.stop ?? selectedRange?.stop ?? selectedBeatTs)
+
   function updateOverlayPos() {
-    if (!chart || !fullscreen || selectedBeatTs === null || !containerEl) {
+    const anchor = overlayAnchorTs
+    if (!chart || !fullscreen || anchor === null || !containerEl) {
       if (overlayPos !== null) overlayPos = null
       return
     }
     const over = chart.over
-    const x = chart.valToPos(selectedBeatTs, 'x')
+    const x = chart.valToPos(anchor, 'x')
     if (!Number.isFinite(x) || x < 0 || x > over.clientWidth) {
       if (overlayPos !== null) overlayPos = null
       return
@@ -898,7 +944,7 @@
 
   $effect(() => {
     fullscreen
-    selectedBeatTs
+    overlayAnchorTs
     updateOverlayPos()
   })
 
@@ -906,8 +952,8 @@
     fullscreen &&
       focusOverlay !== undefined &&
       overlayPos !== null &&
-      selectedBeatTs !== null &&
-      overlayDismissedFor !== selectedBeatTs,
+      overlayAnchorTs !== null &&
+      overlayDismissedFor !== overlayAnchorTs,
   )
 
   function toggleTools() {
@@ -1802,7 +1848,10 @@
   function toggleBadDataMode() {
     badDataMode = !badDataMode
     if (!badDataMode) hoveredMarkId = null
-    if (badDataMode) leaveAddBeatMode()
+    if (badDataMode) {
+      leaveAddBeatMode()
+      leaveRangeMode()
+    }
   }
 
   // Add-beat mode: click near a beat the detector missed. The graph asks the
@@ -1831,6 +1880,300 @@
     badDataMode = false
     hoveredMarkId = null
     selectedMarkId = null
+    leaveRangeMode()
+  }
+
+  // Arrhythmia-range mode (E). A drag across the trace, or a click on an
+  // episode's first beat and then on its last, proposes a range from beat to
+  // beat (`onRangeDraft`), which the parent opens in its editor. A click on a
+  // range selects it, and the selected range's (or the new one's) edges can
+  // be dragged onto other beats. The ranges themselves, the one being edited
+  // and the unsaved one are the parent's; this only draws and proposes.
+  let rangeMode: boolean = $state(false)
+  // A range being made by clicks: its first beat (the next beat clicked ends
+  // it), and the beat under the cursor it would end on.
+  let rangeAnchorTs: number | null = $state(null)
+  let rangeHoverTs: number | null = $state(null)
+  // A drag in progress: as dragged, and snapped to the beats it covers (null
+  // while it covers fewer than two).
+  let rangeDragRaw: { start: number; stop: number } | null = $state(null)
+  let rangeDragSpan: { start: number; stop: number } | null = $state(null)
+  // The range under the cursor in range mode, highlighted: a click opens it.
+  let hoveredRangeId: number | null = $state(null)
+
+  function leaveRangeMode() {
+    if (!rangeMode && rangeAnchorTs === null) return
+    rangeMode = false
+    rangeAnchorTs = null
+    rangeHoverTs = null
+    rangeDragRaw = null
+    rangeDragSpan = null
+    hoveredRangeId = null
+    chart?.redraw()
+  }
+
+  function toggleRangeMode() {
+    if (rangeMode) {
+      leaveRangeMode()
+      return
+    }
+    rangeMode = true
+    badDataMode = false
+    hoveredMarkId = null
+    selectedMarkId = null
+    leaveAddBeatMode()
+  }
+
+  /** Range mode, with the beat at `ts` as a range's first beat: the next beat clicked ends it. */
+  export function startRangeFrom(ts: number): void {
+    if (!rangeMode) toggleRangeMode()
+    rangeAnchorTs = ts
+    rangeHoverTs = null
+    chart?.redraw()
+  }
+
+  /** How many beats lie in `start`..`stop`, when the beats loaded cover all of it (else null). */
+  export function beatsIn(start: number, stop: number): number | null {
+    return rangeBeatCount(start, stop)
+  }
+
+  /** Brings `start`..`stop` into view with some trace either side, unless it is already well in view. */
+  export function showRange(start: number, stop: number): void {
+    if (!chart) return
+    const pad = Math.max((stop - start) * 0.25, (typicalRr ?? 0.1) * 3)
+    const { min, max } = chart.scales.x
+    const wanted = stop - start + 2 * pad
+    if (min != null && max != null && start >= min && stop <= max && max - min <= wanted * 4) return
+    const view = setXView(chart, start - pad, stop + pad)
+    viewChanged = true
+    scheduleRefetch(view.min, view.max)
+  }
+
+  // A distance on screen, in seconds at the current zoom.
+  function pxSpan(u: uPlot, px: number): number {
+    return Math.abs(u.posToVal(px, 'x') - u.posToVal(0, 'x'))
+  }
+
+  function beatTimes(): number[] {
+    return lastBeats.map((beat) => beat.ts)
+  }
+
+  // How many beats a range holds, when the loaded beats cover all of it.
+  function rangeBeatCount(start: number, stop: number): number | null {
+    if (!lastBeatsRange || lastBeatsRange.start > start || lastBeatsRange.end < stop) return null
+    return countBeatsIn(beatTimes(), start, stop)
+  }
+
+  /** The range under `xVal` (the shortest, where several overlap). */
+  function rangeAt(xVal: number): ArrhythmiaRange | undefined {
+    let best: ArrhythmiaRange | undefined
+    for (const range of arrhythmiaRanges) {
+      if (xVal < range.start || xVal > range.stop) continue
+      if (!best || range.stop - range.start < best.stop - best.start) best = range
+    }
+    return best
+  }
+
+  // Whether a point `yPx` from the plot's top is on the band ranges are labelled in.
+  function onRangeBand(u: uPlot, yPx: number): boolean {
+    return yPx >= u.over.clientHeight - RANGE_BAND_PX && yPx <= u.over.clientHeight
+  }
+
+  function selectRangeFromGraph(id: number | null) {
+    rangeAnchorTs = null
+    rangeHoverTs = null
+    onRangeSelect?.(id)
+    chart?.redraw()
+  }
+
+  // A click (not a drag) in range mode: a range's band opens that range; a
+  // beat starts a range there, or ends the one started; inside a range away
+  // from beats opens it; empty trace drops what was half-made or selected.
+  function handleRangeClick(u: uPlot, upEvent: MouseEvent) {
+    const rect = u.over.getBoundingClientRect()
+    const xVal = u.posToVal(upEvent.clientX - rect.left, 'x')
+    const range = rangeAt(xVal)
+    if (range && onRangeBand(u, upEvent.clientY - rect.top)) {
+      selectRangeFromGraph(range.id)
+      return
+    }
+    const beat = findNearestBeat(xVal, pxSpan(u, BEAT_HIT_TOLERANCE_PX))
+    if (beat) {
+      if (rangeAnchorTs === null || beat.ts === rangeAnchorTs) {
+        rangeAnchorTs = beat.ts
+        rangeHoverTs = null
+      } else {
+        const span = { start: Math.min(rangeAnchorTs, beat.ts), stop: Math.max(rangeAnchorTs, beat.ts) }
+        rangeAnchorTs = null
+        rangeHoverTs = null
+        onRangeDraft?.(span)
+      }
+      chart?.redraw()
+      return
+    }
+    if (range) {
+      selectRangeFromGraph(range.id)
+    } else if (rangeAnchorTs !== null) {
+      rangeAnchorTs = null
+      rangeHoverTs = null
+      chart?.redraw()
+    } else if (selectedRangeId !== null) {
+      selectRangeFromGraph(null)
+    }
+  }
+
+  // A press in range mode: on an edge of the range being edited (saved or
+  // new) it moves that edge to the beat the drag ends nearest; elsewhere a
+  // drag proposes a new range over the beats it covers. Shares
+  // `endActiveDrag` with the other drags, so an unmount mid-drag tears it down.
+  function handleRangeDragStart(u: uPlot, downEvent: MouseEvent) {
+    const rect = u.over.getBoundingClientRect()
+    const pressX = downEvent.clientX - rect.left
+    const startPx = downEvent.clientX
+    const slack = pxSpan(u, BEAT_HIT_TOLERANCE_PX)
+    let fixed = u.posToVal(pressX, 'x')
+
+    const editing = rangeDraft ?? selectedRange
+    let resizing = false
+    if (editing) {
+      const toStart = Math.abs(u.valToPos(editing.start, 'x') - pressX)
+      const toStop = Math.abs(u.valToPos(editing.stop, 'x') - pressX)
+      if (Math.min(toStart, toStop) <= MARK_EDGE_HIT_PX) {
+        resizing = true
+        // The far edge stays where it is.
+        fixed = toStart <= toStop ? editing.stop : editing.start
+      }
+    }
+
+    function spanTo(clientX: number): { start: number; stop: number } | null {
+      const endVal = u.posToVal(clientX - rect.left, 'x')
+      if (resizing) {
+        const edge = findNearestBeat(endVal, Infinity)?.ts
+        if (edge === undefined || edge === fixed) return null
+        return { start: Math.min(fixed, edge), stop: Math.max(fixed, edge) }
+      }
+      const snapped = snapSpanToBeats(beatTimes(), fixed, endVal, slack)
+      return snapped && { start: snapped.start, stop: snapped.stop }
+    }
+
+    function detach() {
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+      rangeDragRaw = null
+      rangeDragSpan = null
+      endActiveDrag = undefined
+    }
+
+    function onMove(moveEvent: MouseEvent) {
+      if (Math.abs(moveEvent.clientX - startPx) < CLICK_DRAG_THRESHOLD_PX) return
+      rangeDragRaw = resizing ? null : { start: fixed, stop: u.posToVal(moveEvent.clientX - rect.left, 'x') }
+      rangeDragSpan = spanTo(moveEvent.clientX)
+      chart?.redraw()
+    }
+
+    function onUp(upEvent: MouseEvent) {
+      const moved = Math.abs(upEvent.clientX - startPx) >= CLICK_DRAG_THRESHOLD_PX
+      const span = moved ? spanTo(upEvent.clientX) : null
+      detach()
+      chart?.redraw()
+      if (!moved) {
+        handleRangeClick(u, upEvent)
+        return
+      }
+      if (!span) {
+        if (!resizing) showBadDataToast('A range runs from one beat to another: drag across at least two beats')
+        return
+      }
+      rangeAnchorTs = null
+      rangeHoverTs = null
+      if (resizing && rangeDraft === null && selectedRange) {
+        if (span.start !== selectedRange.start || span.stop !== selectedRange.stop) {
+          onRangeResize?.(selectedRange.id, span.start, span.stop)
+        }
+      } else {
+        onRangeDraft?.(span)
+      }
+    }
+
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
+    endActiveDrag = detach
+  }
+
+  // Range mode: the range under the cursor is highlighted; while a range is
+  // being made by clicks, the beat under the cursor shows where it would end.
+  function handleRangeHover(u: uPlot, event: MouseEvent) {
+    if (!rangeMode || rangeDragRaw || rangeDragSpan) return
+    const rect = u.over.getBoundingClientRect()
+    const xVal = u.posToVal(event.clientX - rect.left, 'x')
+    if (rangeAnchorTs !== null) {
+      const ts = findNearestBeat(xVal, Infinity)?.ts ?? null
+      if (ts !== rangeHoverTs) {
+        rangeHoverTs = ts
+        chart?.redraw()
+      }
+      return
+    }
+    const next = rangeAt(xVal)?.id ?? null
+    if (next !== hoveredRangeId) {
+      hoveredRangeId = next
+      chart?.redraw()
+    }
+  }
+
+  // The details of the ranges and bad-data marks under the cursor, shown once
+  // it has rested there a moment and following it while it stays over the
+  // same ones. Hidden by any press, drag, wheel or view change.
+  let regionTip: { rangeIds: number[]; markIds: number[]; left: number; top: number } | null = $state(null)
+  // What the cursor is over now (shown, or waiting to be), and where.
+  let regionTipKey = ''
+  let regionTipPoint = { x: 0, y: 0 }
+  let regionTipTimer: ReturnType<typeof setTimeout> | undefined
+
+  function hideRegionTip() {
+    if (regionTipTimer !== undefined) {
+      clearTimeout(regionTipTimer)
+      regionTipTimer = undefined
+    }
+    regionTipKey = ''
+    if (regionTip !== null) regionTip = null
+  }
+
+  function regionTipPlace(u: uPlot): { left: number; top: number } {
+    const over = u.over
+    const baseLeft = (containerEl?.offsetLeft ?? 0) + over.offsetLeft
+    const baseTop = (containerEl?.offsetTop ?? 0) + over.offsetTop
+    const { x, y } = regionTipPoint
+    const flip = x + 16 + REGION_TIP_WIDTH_PX > over.clientWidth
+    const left = flip ? baseLeft + x - 16 - REGION_TIP_WIDTH_PX : baseLeft + x + 16
+    return { left: Math.max(0, left), top: baseTop + Math.max(0, Math.min(y + 16, over.clientHeight - 48)) }
+  }
+
+  function updateRegionTip(u: uPlot, event: MouseEvent) {
+    if (endActiveDrag !== undefined || (event.buttons & 1) !== 0) {
+      hideRegionTip()
+      return
+    }
+    const rect = u.over.getBoundingClientRect()
+    regionTipPoint = { x: event.clientX - rect.left, y: event.clientY - rect.top }
+    const xVal = u.posToVal(regionTipPoint.x, 'x')
+    const rangeIds = arrhythmiaRanges.filter((r) => xVal >= r.start && xVal <= r.stop).map((r) => r.id)
+    const markIds = badDataMarks.filter((m) => xVal >= m.start && xVal <= m.stop).map((m) => m.id)
+    const key = [...rangeIds.map((id) => `r${id}`), ...markIds.map((id) => `b${id}`)].join(',')
+    if (key === '') {
+      hideRegionTip()
+      return
+    }
+    if (key === regionTipKey) {
+      if (regionTip) regionTip = { ...regionTip, ...regionTipPlace(u) }
+      return
+    }
+    hideRegionTip()
+    regionTipKey = key
+    regionTipTimer = setTimeout(() => {
+      regionTipTimer = undefined
+      regionTip = { rangeIds, markIds, ...regionTipPlace(u) }
+    }, REGION_TIP_DELAY_MS)
   }
 
   async function snapPendingTo(ts: number) {
@@ -2295,13 +2638,23 @@
   // coordinate-conversion API the pan/zoom/bad-data-mark code above already
   // uses, then hit-tests it against the retained beats.
   function handleBeatClick(u: uPlot, upEvent: MouseEvent) {
-    if (!onBeatSelect) return
     const rect = u.over.getBoundingClientRect()
     const xVal = u.posToVal(upEvent.clientX - rect.left, 'x')
+    // An arrhythmia range's labelled band opens that range; so does a click
+    // inside a range that is not on a beat.
+    const range = rangeAt(xVal)
+    if (range && onRangeBand(u, upEvent.clientY - rect.top)) {
+      selectRangeFromGraph(range.id)
+      return
+    }
+    if (!onBeatSelect) return
     const unitsPerPx = u.posToVal(1, 'x') - u.posToVal(0, 'x')
     const toleranceVal = Math.abs(unitsPerPx) * BEAT_HIT_TOLERANCE_PX
     const beat = findNearestBeat(xVal, toleranceVal)
-    if (!beat) return
+    if (!beat) {
+      if (range) selectRangeFromGraph(range.id)
+      return
+    }
     const select = () => {
       noteManualSelection()
       onBeatSelect?.(beat)
@@ -2329,6 +2682,10 @@
 
     if (badDataMode) {
       handleBadDataDragStart(u, downEvent)
+      return
+    }
+    if (rangeMode) {
+      handleRangeDragStart(u, downEvent)
       return
     }
 
@@ -2548,7 +2905,7 @@
     if (event.button !== 0 || !chart || !fullExtent || !overviewEl) return
     const target = event.target as Element | null
     // A bad-data mark is a button of its own (it opens the mark's editor).
-    if (target?.closest('.bad-data-mark')) return
+    if (target?.closest('.bad-data-mark, .arrhythmia-range-mark')) return
     const rect = overviewEl.getBoundingClientRect()
     const span = fullExtent.end - fullExtent.start
     if (rect.width <= 0 || span <= 0) return
@@ -3423,12 +3780,25 @@
     return {
       hooks: {
         ready: (u) => {
-          u.over.addEventListener('mousedown', (e) => handleDragStart(u, e))
-          u.over.addEventListener('wheel', (e) => handleWheel(u, e))
-          u.over.addEventListener('mousemove', (e) => handleBadDataHover(u, e))
+          u.over.addEventListener('mousedown', (e) => {
+            hideRegionTip()
+            handleDragStart(u, e)
+          })
+          u.over.addEventListener('wheel', (e) => {
+            hideRegionTip()
+            handleWheel(u, e)
+          })
+          u.over.addEventListener('mousemove', (e) => {
+            handleBadDataHover(u, e)
+            handleRangeHover(u, e)
+            updateRegionTip(u, e)
+          })
           u.over.addEventListener('mouseleave', () => {
-            if (hoveredMarkId !== null) {
+            hideRegionTip()
+            if (hoveredMarkId !== null || hoveredRangeId !== null || rangeHoverTs !== null) {
               hoveredMarkId = null
+              hoveredRangeId = null
+              rangeHoverTs = null
               chart?.redraw()
             }
           })
@@ -3441,6 +3811,8 @@
           if (key !== 'x') return
           const { min, max } = u.scales.x
           if (min == null || max == null) return
+          // The trace moved under the cursor: what a tooltip said may not be there now.
+          hideRegionTip()
           sliderCenter = (min + max) / 2
           sliderHalfWidth = (max - min) / 2
           // The hint (and the normal beats themselves) follow the view.
@@ -3541,6 +3913,146 @@
   /** The bad-data mark covering `xVal`, if any — for click-to-remove. */
   function markAt(xVal: number): BadDataMark | undefined {
     return badDataMarks.find((mark) => xVal >= mark.start && xVal <= mark.stop)
+  }
+
+  // Paints one arrhythmia range: a tint over the plot, lines on its first
+  // and last beat (dashed while it is not saved), and a band along the
+  // bottom labelled with its categories. Unlike a bad-data mark, which is a
+  // plain red tint, so the two never read as the same thing (also in black &
+  // white, where the band and its label tell them apart).
+  function paintRange(
+    u: uPlot,
+    start: number,
+    stop: number,
+    colors: { fill: string; stroke: string; text: string },
+    options: { label: string; selected?: boolean; handles?: boolean; dashed?: boolean },
+  ): void {
+    const { ctx } = u
+    const px = uPlot.pxRatio
+    const left = u.valToPos(Math.min(start, stop), 'x', true)
+    const right = u.valToPos(Math.max(start, stop), 'x', true)
+    const width = Math.max(2, right - left)
+    const top = u.bbox.top
+    const height = u.bbox.height
+    const band = RANGE_BAND_PX * px
+
+    ctx.fillStyle = colors.fill
+    ctx.fillRect(left, top, width, height)
+
+    ctx.strokeStyle = colors.stroke
+    ctx.lineWidth = (options.selected ? 2 : 1.25) * px
+    ctx.setLineDash(options.dashed ? [6 * px, 4 * px] : [])
+    ctx.beginPath()
+    ctx.moveTo(left, top)
+    ctx.lineTo(left, top + height)
+    ctx.moveTo(left + width, top)
+    ctx.lineTo(left + width, top + height)
+    ctx.stroke()
+    ctx.setLineDash([])
+
+    ctx.globalAlpha = options.dashed ? 0.65 : 0.9
+    ctx.fillStyle = colors.stroke
+    ctx.fillRect(left, top + height - band, width, band)
+    ctx.globalAlpha = 1
+    if (width > 28 * px) {
+      ctx.save()
+      ctx.beginPath()
+      ctx.rect(left, top + height - band, width, band)
+      ctx.clip()
+      ctx.fillStyle = colors.text
+      ctx.font = `${options.selected ? '600 ' : ''}${Math.round(11 * px)}px system-ui, sans-serif`
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(options.label, left + 5 * px, top + height - band / 2)
+      ctx.restore()
+    }
+
+    if (options.handles) {
+      // Grips on both edges: where a drag moves the range to another beat.
+      ctx.fillStyle = colors.stroke
+      for (const x of [left, left + width]) ctx.fillRect(x - 2 * px, top, 4 * px, height)
+    }
+  }
+
+  function rangeLabel(range: ArrhythmiaRange): string {
+    return `${range.uncertain ? 'Unsure · ' : ''}${rangeCategoryText(range.categories)}`
+  }
+
+  // Draws the arrhythmia ranges, the unsaved one, a drag in progress and a
+  // range being made by clicks. Painted in `drawClear` like the bad-data
+  // marks (before them, so bad data reads on top), under the trace.
+  function rangePlugin(): uPlot.Plugin {
+    return {
+      hooks: {
+        drawClear: (u) => {
+          const { ctx } = u
+          try {
+            ctx.save()
+            ctx.beginPath()
+            ctx.rect(u.bbox.left, u.bbox.top, u.bbox.width, u.bbox.height)
+            ctx.clip()
+            const stroke = cssVar('--color-range-stroke', '#4f46e5')
+            const text = cssVar('--color-range-text', '#ffffff')
+            const calm = { fill: cssVar('--color-range-fill', 'rgba(79, 70, 229, 0.1)'), stroke, text }
+            const strong = { fill: cssVar('--color-range-fill-hover', 'rgba(79, 70, 229, 0.22)'), stroke, text }
+
+            for (const range of arrhythmiaRanges) {
+              const selected = range.id === selectedRangeId && rangeDraft === null
+              const highlighted = selected || range.id === hoveredRangeId
+              // A saved range being dragged to new edges shows there instead.
+              const moving = selected && rangeDragSpan !== null && rangeDragRaw === null
+              if (moving) continue
+              paintRange(u, range.start, range.stop, highlighted ? strong : calm, {
+                label: rangeLabel(range),
+                selected,
+                handles: selected && rangeMode,
+              })
+            }
+            if (rangeDraft && !(rangeDragSpan && rangeDragRaw === null)) {
+              paintRange(u, rangeDraft.start, rangeDraft.stop, strong, {
+                label: 'New range (not saved)',
+                selected: true,
+                handles: rangeMode,
+                dashed: true,
+              })
+            }
+            if (rangeDragRaw) {
+              // What the drag covers, faintly, under the beats it snaps to.
+              const left = u.valToPos(Math.min(rangeDragRaw.start, rangeDragRaw.stop), 'x', true)
+              const right = u.valToPos(Math.max(rangeDragRaw.start, rangeDragRaw.stop), 'x', true)
+              ctx.fillStyle = calm.fill
+              ctx.fillRect(left, u.bbox.top, Math.max(1, right - left), u.bbox.height)
+            }
+            if (rangeDragSpan) {
+              const beats = countBeatsIn(beatTimes(), rangeDragSpan.start, rangeDragSpan.stop)
+              paintRange(u, rangeDragSpan.start, rangeDragSpan.stop, strong, {
+                label: `${beats} beats`,
+                selected: true,
+                dashed: true,
+              })
+            }
+            if (rangeAnchorTs !== null) {
+              const end = rangeHoverTs ?? rangeAnchorTs
+              if (end !== rangeAnchorTs) {
+                const lo = Math.min(rangeAnchorTs, end)
+                const hi = Math.max(rangeAnchorTs, end)
+                paintRange(u, lo, hi, strong, {
+                  label: `${countBeatsIn(beatTimes(), lo, hi)} beats`,
+                  dashed: true,
+                })
+              }
+              // The first beat, held.
+              const x = u.valToPos(rangeAnchorTs, 'x', true)
+              ctx.fillStyle = stroke
+              ctx.fillRect(x - 1.5 * uPlot.pxRatio, u.bbox.top, 3 * uPlot.pxRatio, u.bbox.height)
+            }
+            ctx.restore()
+          } catch {
+            // Decoration only: a failed paint must not take the interaction with it.
+          }
+        },
+      },
+    }
   }
 
   // The mount load, pulled out of `onMount` so it can be retried. A first
@@ -3706,6 +4218,7 @@
           plugins: [
             laneLabelPlugin(),
             panZoomPlugin(),
+            rangePlugin(),
             badDataPlugin(),
             flagPlugin(),
             reportLanePlugin(reportLaneState, {
@@ -3923,9 +4436,15 @@
       if (event.key === 'Escape') {
         if (document.querySelector('[role="dialog"]')) return
         if (showFocusOverlay) {
-          overlayDismissedFor = selectedBeatTs
+          overlayDismissedFor = overlayAnchorTs
         } else if (selectedMarkId !== null) {
           selectMark(null)
+        } else if (rangeAnchorTs !== null) {
+          rangeAnchorTs = null
+          rangeHoverTs = null
+          chart?.redraw()
+        } else if (rangeDraft !== null || selectedRangeId !== null) {
+          selectRangeFromGraph(null)
         } else if (pendingBeat) {
           pendingBeat = null
           addBeatError = null
@@ -3934,6 +4453,8 @@
         } else if (badDataMode) {
           badDataMode = false
           hoveredMarkId = null
+        } else if (rangeMode) {
+          leaveRangeMode()
         } else if (fullscreen) {
           fullscreen = false
           toolsCollapsed = false
@@ -4027,7 +4548,15 @@
           if (selectedMark) {
             event.preventDefault()
             void removeBadDataMark(selectedMark)
+          } else if (selectedRange && rangeDraft === null) {
+            event.preventDefault()
+            onRangeDelete?.(selectedRange.id)
           }
+          break
+        case 'e':
+        case 'E':
+          event.preventDefault()
+          toggleRangeMode()
           break
         case 'b':
         case 'B':
@@ -4059,7 +4588,25 @@
       document.removeEventListener('keydown', handleKeydown)
       window.removeEventListener('resize', handleResize)
       if (badDataToastTimer !== undefined) clearTimeout(badDataToastTimer)
+      if (regionTipTimer !== undefined) clearTimeout(regionTipTimer)
     }
+  })
+
+  // The range plugin reads these at draw time, like the bad-data plugin.
+  $effect(() => {
+    arrhythmiaRanges
+    selectedRangeId
+    rangeDraft
+    chart?.redraw()
+  })
+
+  // A range that is gone (deleted, or replaced by a reload) is not hovered.
+  $effect(() => {
+    const ids = new Set(arrhythmiaRanges.map((r) => r.id))
+    untrack(() => {
+      if (hoveredRangeId !== null && !ids.has(hoveredRangeId)) hoveredRangeId = null
+      if (regionTip && regionTip.rangeIds.some((id) => !ids.has(id))) hideRegionTip()
+    })
   })
 
   // The bad-data plugin reads `badDataMarks` at draw time, so adding or
@@ -4124,7 +4671,7 @@
 
   // Positions a bad-data mark within the overview strip as a percentage of
   // the full file extent (not the currently panned/zoomed window).
-  function markLeftPct(mark: BadDataMark): number {
+  function markLeftPct(mark: { start: number; stop: number }): number {
     if (!fullExtent) return 0
     const range = fullExtent.end - fullExtent.start
     if (range <= 0) return 0
@@ -4132,7 +4679,7 @@
     return Math.max(0, Math.min(100, ((left - fullExtent.start) / range) * 100))
   }
 
-  function markWidthPct(mark: BadDataMark): number {
+  function markWidthPct(mark: { start: number; stop: number }): number {
     if (!fullExtent) return 0
     const range = fullExtent.end - fullExtent.start
     if (range <= 0) return 0
@@ -4203,6 +4750,20 @@
       >
         <Icon name="crop" size={14} />
         {badDataMode ? 'Exit bad data mode' : 'Mark bad data'}
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm"
+        class:btn-active={rangeMode}
+        data-testid="range-mode-button"
+        aria-pressed={rangeMode}
+        title={rangeMode
+          ? 'Leave arrhythmia range marking (Esc)'
+          : 'Mark an arrhythmia episode from one beat to another (E)'}
+        onclick={toggleRangeMode}
+      >
+        <Icon name="range" size={14} />
+        {rangeMode ? 'Exit range mode' : 'Arrhythmia range'}
       </button>
       <button
         type="button"
@@ -4477,6 +5038,38 @@
     </div>
   {/if}
 
+  {#if rangeMode}
+    <div class="mode-banner range-mode-banner" data-testid="range-mode-banner">
+      <Icon name="range" size={14} />
+      {#if rangeAnchorTs !== null}
+        <span data-testid="range-anchor-hint">
+          <strong>Range from the beat at {formatTime(rangeAnchorTs, timeStyle, 3)}.</strong>
+          Click the last beat of the episode.
+        </span>
+        <button
+          type="button"
+          class="btn btn-sm"
+          data-testid="range-anchor-cancel-button"
+          onclick={() => {
+            rangeAnchorTs = null
+            rangeHoverTs = null
+            chart?.redraw()
+          }}
+        >
+          Cancel <kbd>Esc</kbd>
+        </button>
+      {:else}
+        <span>
+          <strong>Marking an arrhythmia range.</strong> Drag from the episode's first beat to its last, or click
+          the two beats; the ends snap to beats. Click a range to edit it.
+        </span>
+        <button type="button" class="btn btn-sm" data-testid="exit-range-mode-button" onclick={toggleRangeMode}>
+          Done <kbd>Esc</kbd>
+        </button>
+      {/if}
+    </div>
+  {/if}
+
   {#if addBeatMode}
     <div class="mode-banner" data-testid="add-beat-mode-banner">
       <Icon name="plus" size={14} />
@@ -4561,8 +5154,8 @@
   <div class="graph-stage">
   <div
     class="ecg-graph-container"
-    class:marking={badDataMode || addBeatMode}
-    class:over-mark={hoveredMarkId !== null}
+    class:marking={badDataMode || addBeatMode || rangeMode}
+    class:over-mark={hoveredMarkId !== null || hoveredRangeId !== null}
     data-testid="ecg-graph-container"
     bind:this={containerEl}
     bind:clientWidth={containerWidth}
@@ -4575,19 +5168,20 @@
       style={`left: ${overlayPos.left}px; top: ${overlayPos.top}px; width: ${OVERLAY_WIDTH_PX}px`}
     >
       <div class="focus-overlay-header">
-        <span class="focus-overlay-title">Beat details</span>
+        <span class="focus-overlay-title">{overlayForRange ? 'Arrhythmia range' : 'Beat details'}</span>
         <button
           type="button"
           class="icon-btn"
           data-testid="focus-overlay-close"
-          aria-label="Close beat details"
+          aria-label={overlayForRange ? 'Close the range' : 'Close beat details'}
           title="Close (Esc)"
-          onclick={() => (overlayDismissedFor = selectedBeatTs)}
+          onclick={() => (overlayDismissedFor = overlayAnchorTs)}
         >
           <Icon name="x" size={14} />
         </button>
       </div>
       {@render focusOverlay?.()}
+      {#if !overlayForRange}
       <ul class="nav-hint focus-overlay-keys" aria-label="Keyboard shortcuts">
         <li><kbd>C</kbd> Arrhythmia</li>
         <li><kbd>R</kbd> Not arrhythmia</li>
@@ -4599,6 +5193,61 @@
           <li><kbd>,</kbd>/<kbd>.</kbd> Report labels</li>
         {/if}
       </ul>
+      {/if}
+    </div>
+  {/if}
+
+  {#if regionTip}
+    {@const tipRanges = arrhythmiaRanges.filter((r) => regionTip?.rangeIds.includes(r.id))}
+    {@const tipMarks = badDataMarks.filter((m) => regionTip?.markIds.includes(m.id))}
+    <div
+      class="region-tip"
+      role="tooltip"
+      data-testid="region-tooltip"
+      style={`left: ${regionTip.left}px; top: ${regionTip.top}px; width: ${REGION_TIP_WIDTH_PX}px`}
+    >
+      {#each tipRanges as range (range.id)}
+        {@const beats = rangeBeatCount(range.start, range.stop)}
+        <div class="region-tip-item" data-testid="region-tip-range">
+          <div class="region-tip-title">
+            <span class="region-tip-swatch region-tip-swatch--range" aria-hidden="true"></span>
+            Arrhythmia range
+            {#if range.uncertain}<span class="region-tip-badge">Unsure</span>{/if}
+          </div>
+          <div class="region-tip-categories">{rangeCategoryText(range.categories)}</div>
+          <div class="region-tip-meta">
+            {formatTime(range.start, timeStyle, 3)} – {formatTime(range.stop, timeStyle, 3)}
+            · {formatDuration(range.stop - range.start)}{#if beats !== null}&nbsp;· {beats} beats{/if}
+          </div>
+          {#if range.note}
+            <div class="region-tip-note">{range.note}</div>
+          {/if}
+          {#if range.created_at}
+            <div class="region-tip-meta">Marked {formatEditTime(range.created_at)}</div>
+          {/if}
+          {#if range.updated_at && changedAfter(range.created_at, range.updated_at)}
+            <div class="region-tip-meta">Changed {formatEditTime(range.updated_at)}</div>
+          {/if}
+        </div>
+      {/each}
+      {#each tipMarks as mark (mark.id)}
+        <div class="region-tip-item" data-testid="region-tip-bad-data">
+          <div class="region-tip-title">
+            <span class="region-tip-swatch region-tip-swatch--bad" aria-hidden="true"></span>
+            Bad data
+          </div>
+          <div class="region-tip-meta">
+            {formatTime(mark.start, timeStyle, 3)} – {formatTime(mark.stop, timeStyle, 3)}
+            · {formatDuration(mark.stop - mark.start)}
+          </div>
+          {#if mark.created_at}
+            <div class="region-tip-meta">Marked {formatEditTime(mark.created_at)}</div>
+          {/if}
+          {#if mark.updated_at && changedAfter(mark.created_at, mark.updated_at)}
+            <div class="region-tip-meta">Changed {formatEditTime(mark.updated_at)}</div>
+          {/if}
+        </div>
+      {/each}
     </div>
   {/if}
   </div>
@@ -4652,9 +5301,29 @@
         bind:this={overviewEl}
         bind:clientWidth={overviewWidth}
         onpointerdown={handleOverviewPointerDown}
-        title="The whole recording: flagged beats (amber to review, blue looked at, green decided) and bad data (red). Drag the box or click to move."
+        title="The whole recording: flagged beats (amber to review, blue looked at, green decided), arrhythmia ranges (indigo, along the top) and bad data (red, along the bottom). Drag the box or click to move."
       >
         <canvas class="overview-canvas" bind:this={overviewCanvas} aria-hidden="true"></canvas>
+        {#if arrhythmiaRanges.length > 0}
+          <div data-testid="arrhythmia-ranges-bar" class="arrhythmia-ranges-bar">
+            {#each arrhythmiaRanges as range (range.id)}
+              {@const text = `Arrhythmia range ${formatTime(range.start, timeStyle, 2)} to ${formatTime(range.stop, timeStyle, 2)}: ${rangeLabel(range)}`}
+              <button
+                type="button"
+                data-testid="arrhythmia-range-mark"
+                class="arrhythmia-range-mark"
+                style={`left: ${markLeftPct(range)}%; width: ${markWidthPct(range)}%`}
+                class:selected={range.id === selectedRangeId}
+                onclick={() => {
+                  selectRangeFromGraph(range.id)
+                  showRange(range.start, range.stop)
+                }}
+                title={`${text} (click to go there and edit it)`}
+                aria-label={`${text}, click to go there and edit it`}
+              ></button>
+            {/each}
+          </div>
+        {/if}
         {#if badDataMarks.length > 0}
           <div data-testid="bad-data-marks-bar" class="bad-data-marks-bar">
             {#each badDataMarks as mark (mark.id)}
@@ -4910,6 +5579,27 @@
           </span>
         {/each}
       </div>
+      {#if arrhythmiaRanges.length > 0 || badDataMarks.length > 0 || rangeDraft}
+        <!-- The key to the stretches marked by hand, shaded behind the trace. -->
+        <div class="legend-row" data-testid="legend-region-key" role="group" aria-label="Marked stretches">
+          <span
+            class="legend-row-title"
+            title="Stretches of the recording marked by hand. Rest the pointer on one on the graph for its details."
+          >
+            Marked
+          </span>
+          <span class="legend-region" title="Arrhythmia episodes marked from one beat to another (E)">
+            <span class="legend-region-swatch legend-region-swatch--range" aria-hidden="true"></span>
+            Arrhythmia range
+            <span class="legend-chip-count" data-testid="legend-count-ranges">{arrhythmiaRanges.length}</span>
+          </span>
+          <span class="legend-region" title="Unusable stretches of trace (B)">
+            <span class="legend-region-swatch legend-region-swatch--bad" aria-hidden="true"></span>
+            Bad data
+            <span class="legend-chip-count" data-testid="legend-count-bad-data">{badDataMarks.length}</span>
+          </span>
+        </div>
+      {/if}
       {#if filtersActive}
         <div class="legend-filter-summary" data-testid="legend-filter-summary" role="status">
           <Icon name="filter" size={12} />
@@ -5320,7 +6010,105 @@
     pointer-events: none;
   }
 
-  /* The marks sit along the strip's bottom edge, under the view box. */
+  /* Arrhythmia ranges along the strip's top edge, bad data along its bottom. */
+  .arrhythmia-ranges-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 6px;
+  }
+
+  .arrhythmia-range-mark {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 3px;
+    opacity: 0.75;
+    background: var(--color-range-stroke, #4f46e5);
+    border: none;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .arrhythmia-range-mark.selected {
+    opacity: 1;
+    outline: 2px solid var(--color-range-stroke, #4f46e5);
+    outline-offset: 1px;
+  }
+
+  .range-mode-banner {
+    border-color: var(--color-range-stroke, #4f46e5);
+    background: var(--color-range-fill, rgba(79, 70, 229, 0.1));
+  }
+
+  .region-tip {
+    position: absolute;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding: var(--space-2);
+    border: 1px solid var(--color-border, #d3dae1);
+    border-radius: var(--radius-sm, 4px);
+    background: var(--color-surface, #fff);
+    box-shadow: var(--shadow-md);
+    font-size: var(--font-size-sm);
+    line-height: 1.35;
+    pointer-events: none;
+  }
+
+  .region-tip-item + .region-tip-item {
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--color-border, #d3dae1);
+  }
+
+  .region-tip-title {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    font-weight: 600;
+  }
+
+  .region-tip-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    flex: none;
+  }
+
+  .region-tip-swatch--range {
+    background: var(--color-range-stroke, #4f46e5);
+  }
+
+  .region-tip-swatch--bad {
+    background: var(--color-bad-data-stroke, rgba(185, 28, 28, 0.5));
+  }
+
+  .region-tip-badge {
+    margin-left: auto;
+    padding: 0 var(--space-1);
+    border: 1px solid var(--color-warning, #b45309);
+    border-radius: 999px;
+    color: var(--color-warning, #b45309);
+    font-size: 0.7rem;
+    font-weight: 600;
+  }
+
+  .region-tip-meta {
+    color: var(--color-text-muted, #5b6b7c);
+  }
+
+  .region-tip-note {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
   .bad-data-marks-bar {
     position: absolute;
     left: 0;
@@ -5607,6 +6395,32 @@
     align-items: center;
     gap: 2px var(--space-1);
     min-width: 0;
+  }
+
+  .legend-region {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px var(--space-1);
+    font-size: 0.75rem;
+  }
+
+  .legend-region-swatch {
+    width: 14px;
+    height: 10px;
+    box-sizing: border-box;
+    border-radius: 2px;
+  }
+
+  .legend-region-swatch--range {
+    border: 1px solid var(--color-range-stroke, #4f46e5);
+    border-bottom-width: 4px;
+    background: var(--color-range-fill-hover, rgba(79, 70, 229, 0.22));
+  }
+
+  .legend-region-swatch--bad {
+    border: 1px solid var(--color-bad-data-stroke, rgba(185, 28, 28, 0.5));
+    background: var(--color-bad-data-fill-hover, rgba(185, 28, 28, 0.28));
   }
 
   .legend-row-title {

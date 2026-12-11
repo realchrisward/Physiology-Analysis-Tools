@@ -42,6 +42,7 @@ from backend.models import (
     BeatSettingsModel,
     ReportApplyRequest,
     ReportApplyResult,
+    ReportArrhythmiaRange,
     ReportBadDataRange,
     ReportBeat,
     ReportBeatResult,
@@ -656,9 +657,12 @@ def _read_settings(wb) -> dict[str, object]:
     return {}
 
 
-def _read_bad_data_marks(wb) -> list[ReportBadDataRange]:
+def _span_sheet(wb, title: str) -> tuple[_Table, dict[str, int]] | None:
+    """The sheet called `title` (compared compactly) as a table below its
+    first header row that has start and stop columns, with its columns by
+    compact name; None when there is no such sheet or header."""
     for ws in wb.worksheets:
-        if _compact(ws.title) != "baddatamarks":
+        if _compact(ws.title) != title:
             continue
         for number, row in enumerate(_head_rows(ws), start=1):
             headers = _header_texts(row)
@@ -667,16 +671,84 @@ def _read_bad_data_marks(wb) -> list[ReportBadDataRange]:
                 by_name.setdefault(_compact(header), position)
             if "start" not in by_name or "stop" not in by_name:
                 continue
-            table = _read_table(ws, number, headers)
-            start = _as_floats(table.column(by_name["start"]))
-            stop = _as_floats(table.column(by_name["stop"]))
-            marks = []
-            for a, b in zip(start.tolist(), stop.tolist()):
-                if math.isfinite(a) and math.isfinite(b):
-                    marks.append(ReportBadDataRange(start=min(a, b), stop=max(a, b)))
-            return marks
+            return _read_table(ws, number, headers), by_name
+        return None
+    return None
+
+
+def _text_cells(table: _Table, by_name: dict[str, int], name: str) -> list[str | None]:
+    """A text column (dates as ISO), None per blank cell or for no column."""
+    position = by_name.get(name)
+    if position is None:
+        return [None] * len(table.rows)
+    out: list[str | None] = []
+    for value in table.column(position).tolist():
+        if _blank_cell(value):
+            out.append(None)
+        elif isinstance(value, (datetime.datetime, datetime.date)):
+            out.append(value.isoformat())
+        else:
+            text = _stringify(_plain(value))
+            out.append(text or None)
+    return out
+
+
+def _read_bad_data_marks(wb) -> list[ReportBadDataRange]:
+    found = _span_sheet(wb, "baddatamarks")
+    if found is None:
         return []
-    return []
+    table, by_name = found
+    start = _as_floats(table.column(by_name["start"]))
+    stop = _as_floats(table.column(by_name["stop"]))
+    created = _text_cells(table, by_name, "createdat")
+    updated = _text_cells(table, by_name, "updatedat")
+    marks = []
+    for a, b, made, changed in zip(start.tolist(), stop.tolist(), created, updated):
+        if math.isfinite(a) and math.isfinite(b):
+            marks.append(
+                ReportBadDataRange(
+                    start=min(a, b), stop=max(a, b), created_at=made, updated_at=changed
+                )
+            )
+    return marks
+
+
+def _read_arrhythmia_ranges(wb) -> list[ReportArrhythmiaRange]:
+    """This app's own `arrhythmia_ranges` sheet. A range with no category it
+    knows is kept as 'other_arrhythmia'; one without two distinct times is
+    left out."""
+    found = _span_sheet(wb, "arrhythmiaranges")
+    if found is None:
+        return []
+    table, by_name = found
+    start = _as_floats(table.column(by_name["start"]))
+    stop = _as_floats(table.column(by_name["stop"]))
+    count = len(table.rows)
+    unsure = (
+        np.nan_to_num(_as_floats(table.column(by_name["uncertain"]), bools=True)) != 0
+        if "uncertain" in by_name
+        else np.zeros(count, dtype=bool)
+    )
+    names = _text_cells(table, by_name, "categories")
+    notes = _text_cells(table, by_name, "note")
+    created = _text_cells(table, by_name, "createdat")
+    updated = _text_cells(table, by_name, "updatedat")
+    ranges = []
+    for i, (a, b) in enumerate(zip(start.tolist(), stop.tolist())):
+        if not (math.isfinite(a) and math.isfinite(b)) or a == b:
+            continue
+        ranges.append(
+            ReportArrhythmiaRange(
+                start=min(a, b),
+                stop=max(a, b),
+                categories=db.parse_categories(names[i]) or ["other_arrhythmia"],
+                uncertain=bool(unsure[i]),
+                note=notes[i],
+                created_at=created[i],
+                updated_at=updated[i],
+            )
+        )
+    return ranges
 
 
 def _recording_span(cache_entry) -> tuple[float, float] | None:
@@ -701,6 +773,7 @@ class _Workbook:
     table: _Table
     settings_raw: dict[str, object]
     bad_data_marks: list[ReportBadDataRange]
+    arrhythmia_ranges: list[ReportArrhythmiaRange]
 
 
 def _read_workbook(report_path: str) -> _Workbook:
@@ -759,6 +832,7 @@ def _read_sheets(wb) -> _Workbook:
         table=table,
         settings_raw=_read_settings(wb),
         bad_data_marks=_read_bad_data_marks(wb),
+        arrhythmia_ranges=_read_arrhythmia_ranges(wb),
     )
 
 
@@ -903,6 +977,7 @@ def _build_entry(report_path: str, recording_path: str, state) -> _Entry:
         name_matches_recording=name_ok,
         settings={k: _stringify(v) for k, v in settings_raw.items()},
         bad_data_marks=parsed.bad_data_marks,
+        arrhythmia_ranges=parsed.arrhythmia_ranges,
         skipped_rows=skipped_rows,
     )
     entry = _Entry(
@@ -1689,6 +1764,7 @@ def _apply_report_locked(payload: ReportApplyRequest, state) -> ReportApplyResul
     except Exception as e:
         return ReportApplyResult(status="error", error=f"Could not use the report: {e}")
     marks = entry.summary.bad_data_marks
+    ranges = entry.summary.arrhythmia_ranges
 
     conn = db.connect(state.db_path)
     try:
@@ -1730,8 +1806,29 @@ def _apply_report_locked(payload: ReportApplyRequest, state) -> ReportApplyResul
             ),
         )
         conn.executemany(
-            "INSERT INTO bad_data_marks (file_id, start, stop) VALUES (?, ?, ?)",
-            [(file_id, mark.start, mark.stop) for mark in marks],
+            "INSERT INTO bad_data_marks (file_id, start, stop, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                (file_id, mark.start, mark.stop, mark.created_at, mark.updated_at)
+                for mark in marks
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO arrhythmia_ranges (file_id, start, stop, categories, "
+            "uncertain, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    file_id,
+                    span.start,
+                    span.stop,
+                    db.join_categories(span.categories),
+                    int(span.uncertain),
+                    span.note,
+                    span.created_at,
+                    span.updated_at,
+                )
+                for span in ranges
+            ],
         )
         # Hand-added beats stay hand-added: a later re-detect puts them back.
         if "manual_added_at" in frame.columns:
@@ -1771,6 +1868,7 @@ def _apply_report_locked(payload: ReportApplyRequest, state) -> ReportApplyResul
         beats=count,
         reviewed=int((frame["review_state"] != "unreviewed").sum()),
         bad_data_marks=len(marks),
+        arrhythmia_ranges=len(ranges),
         skipped_outside=skipped_outside,
         mean_hr=float(frame["HR"].mean()) if count else None,
         duration=float(frame["ts"].iloc[-1] - frame["ts"].iloc[0]) if count else None,

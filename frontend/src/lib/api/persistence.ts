@@ -2,6 +2,9 @@ import { afterReviewChange } from '../reviewChanges'
 import { apiGet, apiPost } from './http'
 import type {
   AdoptPreviousResult,
+  ArrhythmiaRange,
+  ArrhythmiaRangeDeleteResult,
+  ArrhythmiaRangeResult,
   BadDataAddResult,
   BadDataDeleteResult,
   BadDataUpdateResult,
@@ -110,6 +113,37 @@ export function updateBadData(
 
 export function deleteBadData(path: string, id: number): Promise<BadDataDeleteResult> {
   return apiPost('/files/bad-data', 'DELETE', { path, id })
+}
+
+// What an arrhythmia range holds besides its span.
+export interface ArrhythmiaRangeFields {
+  categories: string[]
+  uncertain: boolean
+  note: string | null
+}
+
+// Marks an arrhythmia episode from the beat at `start` to the one at `stop`.
+// The beats inside are not changed.
+export function addArrhythmiaRange(
+  path: string,
+  start: number,
+  stop: number,
+  fields: ArrhythmiaRangeFields,
+): Promise<ArrhythmiaRangeResult> {
+  return afterReviewChange(apiPost('/files/arrhythmia-ranges', 'POST', { path, start, stop, ...fields }), path)
+}
+
+// Changes only the fields given (`note: null` clears the note).
+export function updateArrhythmiaRange(
+  path: string,
+  id: number,
+  changes: Partial<Pick<ArrhythmiaRange, 'start' | 'stop' | 'categories' | 'uncertain' | 'note'>>,
+): Promise<ArrhythmiaRangeResult> {
+  return afterReviewChange(apiPost('/files/arrhythmia-ranges', 'PATCH', { path, id, ...changes }), path)
+}
+
+export function deleteArrhythmiaRange(path: string, id: number): Promise<ArrhythmiaRangeDeleteResult> {
+  return afterReviewChange(apiPost('/files/arrhythmia-ranges', 'DELETE', { path, id }), path)
 }
 
 // Where a beat added near `ts` belongs: the R peak the click was aiming at.

@@ -43,6 +43,13 @@
   --color-bad-data-fill-hover: rgba(185, 28, 28, 0.28);
   --color-bad-data-stroke: rgba(185, 28, 28, 0.5);
 
+  /* Arrhythmia ranges (episodes marked from beat to beat): indigo, a hue no
+     bad-data mark or category marker uses, with a labelled band. */
+  --color-range-fill: rgba(79, 70, 229, 0.1);
+  --color-range-fill-hover: rgba(79, 70, 229, 0.22);
+  --color-range-stroke: #4f46e5;
+  --color-range-text: #ffffff;
+
   /* Color: arrhythmia categories (graph markers + legend + BeatCategoryPanel
      chips — see lib/categories.ts). Distinct hues; shape is the primary
      colorblind/bw-safe distinguisher (see CATEGORY_SHAPE), color is a
@@ -135,6 +142,11 @@
     --color-bad-data-fill-hover: rgba(248, 113, 113, 0.32);
     --color-bad-data-stroke: rgba(248, 113, 113, 0.6);
 
+    --color-range-fill: rgba(129, 140, 248, 0.14);
+    --color-range-fill-hover: rgba(129, 140, 248, 0.3);
+    --color-range-stroke: #818cf8;
+    --color-range-text: #1e1b4b;
+
     --color-cat-bradycardia: #60a5fa;
     --color-cat-tachycardia: #f87171;
     --color-cat-skipped: #a78bfa;
@@ -196,6 +208,11 @@
   --color-bad-data-fill-hover: rgba(248, 113, 113, 0.32);
   --color-bad-data-stroke: rgba(248, 113, 113, 0.6);
 
+  --color-range-fill: rgba(129, 140, 248, 0.14);
+  --color-range-fill-hover: rgba(129, 140, 248, 0.3);
+  --color-range-stroke: #818cf8;
+  --color-range-text: #1e1b4b;
+
   --color-cat-bradycardia: #60a5fa;
   --color-cat-tachycardia: #f87171;
   --color-cat-skipped: #a78bfa;
@@ -252,6 +269,12 @@
   --color-bad-data-fill: rgba(0, 0, 0, 0.12);
   --color-bad-data-fill-hover: rgba(0, 0, 0, 0.26);
   --color-bad-data-stroke: rgba(0, 0, 0, 0.65);
+
+  /* Told apart from bad data by the labelled band and edge lines. */
+  --color-range-fill: rgba(0, 0, 0, 0.06);
+  --color-range-fill-hover: rgba(0, 0, 0, 0.16);
+  --color-range-stroke: #000000;
+  --color-range-text: #ffffff;
 
   /* Grayscale lightness steps — shape (see CATEGORY_SHAPE in
      lib/categories.ts) is the real distinguisher here, these just add a
