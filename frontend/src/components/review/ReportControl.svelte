@@ -290,7 +290,7 @@
           type="button"
           class="btn btn-sm use-as-review"
           data-testid="report-use-as-review-button"
-          title="Make the report's beats, decisions and bad-data marks this recording's review (you can keep a backup of your review first)"
+          title="Make the report's beats, decisions and bad-data marks this recording's review (your review now is kept in version history)"
           onclick={useAsReview}
         >
           Replace my review with this report…

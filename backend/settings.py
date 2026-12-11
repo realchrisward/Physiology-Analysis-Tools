@@ -1,9 +1,10 @@
 import os
+import sqlite3
 
 from fastapi import APIRouter, Request
 from physiology_analysis_tools.modules import arrhythmia_detection, heartbeat_detection
 
-from backend import db
+from backend import db, snapshots
 from backend.models import (
     ArrhythmiaSettingsModel,
     BeatSettingsModel,
@@ -12,6 +13,7 @@ from backend.models import (
     SettingsPayload,
     SettingsResult,
 )
+from backend.recovery import snapshot_info
 
 router = APIRouter(tags=["settings"])
 
@@ -93,10 +95,10 @@ def get_database_info(request: Request) -> DatabaseInfoResult:
 
 @router.delete("/settings/database", response_model=DatabaseResetResult)
 def reset_database(request: Request) -> DatabaseResetResult:
-    """Deletes the on-disk SQLite file outright - every file's beats, review
-    decisions, manual edits, and bad-data marks - then immediately recreates
-    an empty one with the current schema, so the app is never left pointing
-    at a missing file.
+    """Deletes the on-disk SQLite file - every file's beats, review
+    decisions, manual edits, and bad-data marks - after keeping it as a
+    `reset` snapshot, then immediately recreates an empty one with the
+    current schema, so the app is never left pointing at a missing file.
 
     Also drops the in-memory beat/typical-RR caches: `beat_cache` holds each
     file's review state synced down from the row this just deleted (see
@@ -104,6 +106,18 @@ def reset_database(request: Request) -> DatabaseResetResult:
     serving now-discarded review decisions until the process restarts.
     """
     db_path = request.app.state.db_path
+    # The database is kept as a snapshot first (as found on disk if it is too
+    # damaged to copy), so a reset can be undone from Settings > Database.
+    # Without that copy nothing is deleted.
+    kept = None
+    if os.path.exists(db_path):
+        try:
+            kept = snapshots.create_snapshot(db_path, snapshots.REASON_RESET, raw_fallback=True)
+        except (snapshots.SnapshotError, OSError, sqlite3.DatabaseError) as e:
+            return DatabaseResetResult(
+                status="error",
+                error=f"Nothing was deleted: a copy of the database could not be kept first ({e}).",
+            )
     try:
         # SQLite's WAL mode can leave -wal/-shm sidecar files alongside the
         # main one; removing only the main file would leave stale pages in
@@ -115,6 +129,7 @@ def reset_database(request: Request) -> DatabaseResetResult:
         request.app.state.beat_cache.clear()
         request.app.state.typical_rr_cache.clear()
         getattr(request.app.state, "recording_settings", {}).clear()
-        return DatabaseResetResult(status="ok")
+        request.app.state.integrity = None
+        return DatabaseResetResult(status="ok", snapshot=snapshot_info(kept))
     except OSError as e:
-        return DatabaseResetResult(status="error", error=str(e))
+        return DatabaseResetResult(status="error", error=str(e), snapshot=snapshot_info(kept))

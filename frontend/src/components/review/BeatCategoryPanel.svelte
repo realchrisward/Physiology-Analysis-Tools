@@ -5,6 +5,7 @@
   import { shouldIgnoreShortcut } from '../../lib/shortcuts'
   import type { ArrhythmiaRange, CategoryUpdateResult, WindowBeat } from '../../lib/api/types'
   import Icon from '../shared/Icon.svelte'
+  import ActionHistory from './ActionHistory.svelte'
   import { formatDecimal, formatDuration, formatEditTime } from '../../lib/format'
   import { formatTime } from '../../lib/timeFormat'
   import { currentTimeStyle } from '../../lib/stores/graphPrefs.svelte'
@@ -685,6 +686,8 @@
       </button>
     {/if}
   </div>
+
+  <ActionHistory {path} target={{ beat: beat.ts }} />
 </div>
 
 <style>

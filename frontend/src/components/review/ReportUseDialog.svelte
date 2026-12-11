@@ -1,17 +1,10 @@
-<script module lang="ts">
-  // How to keep the current review when a report replaces it: a backup the
-  // backend keeps for a few days, an .xlsx export, or nothing.
-  export type BackupMode = 'keep' | 'export' | 'none'
-</script>
-
 <script lang="ts">
   import { onMount } from 'svelte'
   import Icon from '../shared/Icon.svelte'
   import { getFileStateSummary } from '../../lib/api/persistence'
   import type { FileStateSummaryResult } from '../../lib/api/types'
-  import { fileNameOf, formatDate, formatTimeLeft } from '../../lib/format'
+  import { fileNameOf } from '../../lib/format'
   import {
-    BACKUP_DAY_OPTIONS,
     REPORT_LABEL_COLOR_VAR,
     REPORT_LABEL_NAME,
     REPORT_LABELS,
@@ -23,8 +16,8 @@
   // Asks what a report is for, right after it was read: COMPARE with this
   // recording's review (read-only, nothing changes) or REPLACE the review with
   // it. Replacing goes through a second step that says what will be lost, on
-  // which channel the report's beats are saved, and how to keep the old
-  // review (a timed backup, an .xlsx export, or nothing).
+  // which channel the report's beats are saved, and that the old review is
+  // kept in version history (with an .xlsx copy too, if wanted).
   //
   // The dialog only gathers the choice; the review screen carries it out
   // (`onCompare` / `onReplace`), since replacing also has to settle its own
@@ -50,8 +43,8 @@
     onCompare: () => void
     onCancel: () => void
     // Resolves to an error to show, or null once the review was replaced.
-    // `backupDays`: how long a backup ('keep') is kept.
-    onReplace: (channel: string, backup: BackupMode, backupDays: number) => Promise<string | null>
+    // `exportCopy`: save the review now as an .xlsx file first.
+    onReplace: (channel: string, exportCopy: boolean) => Promise<string | null>
   } = $props()
 
   const uid = $props.id()
@@ -66,8 +59,7 @@
   let choice = $state<'compare' | 'replace'>('compare')
   // svelte-ignore state_referenced_locally
   let channel: string = $state(activeChannel)
-  let backup = $state<BackupMode>('keep')
-  let backupDays = $state(7)
+  let exportCopy = $state(false)
   let busy = $state(false)
   let error = $state<string | null>(null)
 
@@ -81,9 +73,9 @@
 
   let decisions = $derived(summary ? (summary.counts['2'] ?? 0) + (summary.counts['-1'] ?? 0) : 0)
   // Anything saved (beats, or bad-data marks drawn before any beat was saved)
-  // is something replacing would lose, so it gets the backup choice.
+  // is something replacing replaces, so the dialog says where it goes.
   let hasSaved = $derived(saved?.status === 'ok' && saved.found && (saved.beats > 0 || saved.bad_data_marks > 0 || (saved.arrhythmia_ranges ?? 0) > 0))
-  // Until it is known what is saved, replacing could lose it without a backup.
+  // Until it is known what is saved, replacing waits.
   let savedKnown = $derived(saved?.status === 'ok')
 
   async function loadSaved() {
@@ -155,10 +147,8 @@
     busy = true
     error = null
     try {
-      // Without the choice on screen (nothing was saved when asked) a backup
-      // is still asked for: something may have been saved since, and the
-      // backend skips backing up an empty review.
-      error = await onReplace(channel, hasSaved ? backup : 'keep', backupDays)
+      // The backend keeps whatever is saved by then in version history.
+      error = await onReplace(channel, hasSaved && exportCopy)
     } catch (err) {
       error = err instanceof Error ? err.message : String(err)
     } finally {
@@ -166,23 +156,11 @@
     }
   }
 
-  function backupUntil(): string {
-    return formatDate(new Date(Date.now() + backupDays * 86400000).toISOString())
-  }
-
   function plural(n: number, one: string, many = `${one}s`): string {
     return `${n.toLocaleString()} ${n === 1 ? one : many}`
   }
 
-  let replaceLabel = $derived(
-    !hasSaved
-      ? 'Use as my review'
-      : backup === 'export'
-        ? 'Save a copy, then replace'
-        : backup === 'none'
-          ? 'Replace without a copy'
-          : 'Keep a backup and replace',
-  )
+  let replaceLabel = $derived(!hasSaved ? 'Use as my review' : exportCopy ? 'Save a copy, then replace' : 'Replace my review')
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -278,7 +256,7 @@
             <span class="choice-title">Replace my review with this report</span>
             <span class="choice-desc">
               The report's beats, decisions and bad-data marks become this recording's review, for example to carry
-              on an earlier review here. You can keep a backup of your review first.
+              on an earlier review here. Your review now is kept in version history.
             </span>
           </span>
         </label>
@@ -378,54 +356,21 @@
       {/if}
 
       {#if hasSaved}
-        <fieldset class="backup">
-          <legend>Keep a copy of your review now?</legend>
+        <div class="backup" data-testid="report-use-version-note">
+          <p class="backup-desc">
+            <Icon name="history" size={14} />
+            Your review now is kept in <em>Version history</em> (Graph &amp; data panel): you can compare it with the
+            report's review or restore it any time{#if saved && saved.versions}, next to the
+            {plural(saved.versions, 'version')} already kept{/if}.
+          </p>
           <label class="backup-option">
-            <input type="radio" name={`${uid}-backup`} value="keep" bind:group={backup} disabled={busy}
-              data-testid="report-use-backup-keep" />
+            <input type="checkbox" bind:checked={exportCopy} disabled={busy} data-testid="report-use-export-copy" />
             <span>
-              <span class="backup-title backup-title-row">
-                Keep a backup in the app for
-                <select
-                  bind:value={backupDays}
-                  disabled={busy}
-                  data-testid="report-use-backup-days"
-                  aria-label="Keep the backup for"
-                  onchange={() => (backup = 'keep')}
-                >
-                  {#each BACKUP_DAY_OPTIONS as option (option)}
-                    <option value={option}>{option} days</option>
-                  {/each}
-                </select>
-              </span>
-              <span class="backup-desc">
-                Restore it any time until <strong>{backupUntil()}</strong> with <em>Restore backup</em> in the top bar.
-              </span>
-            </span>
-          </label>
-          <label class="backup-option">
-            <input type="radio" name={`${uid}-backup`} value="export" bind:group={backup} disabled={busy}
-              data-testid="report-use-backup-export" />
-            <span>
-              <span class="backup-title">Save a copy as an .xlsx file</span>
+              <span class="backup-title">Also save a copy as an .xlsx file</span>
               <span class="backup-desc">You choose where to save it; your review is replaced only once the file is written.</span>
             </span>
           </label>
-          <label class="backup-option">
-            <input type="radio" name={`${uid}-backup`} value="none" bind:group={backup} disabled={busy}
-              data-testid="report-use-backup-none" />
-            <span>
-              <span class="backup-title">Don't keep a copy</span>
-              <span class="backup-desc">Your review now can't be brought back.</span>
-            </span>
-          </label>
-          {#if saved?.backup}
-            <p class="hint text-muted" data-testid="report-use-existing-backup">
-              The backup you already have (made {formatDate(saved.backup.created_at)},
-              {formatTimeLeft(saved.backup.expires_at)}) is kept too.
-            </p>
-          {/if}
-        </fieldset>
+        </div>
       {/if}
 
       <p class="hint text-muted">
@@ -599,6 +544,13 @@
     gap: var(--space-2);
   }
 
+  .backup > .backup-desc {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    margin: 0;
+  }
+
   .sr-only {
     position: absolute;
     width: 1px;
@@ -704,26 +656,11 @@
     overflow-wrap: anywhere;
   }
 
-  .backup-title-row {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-  }
-
-  .backup-title-row select {
-    padding: 1px var(--space-1);
-    font-size: var(--font-size-sm);
-    font-weight: 400;
-  }
 
 
 
 
-  .backup legend {
-    padding: 0;
-    margin-bottom: var(--space-1);
-  }
+
 
   .backup-option {
     display: flex;

@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  export type TabId = 'general' | 'review' | 'appearance' | 'database' | 'recovery' | 'about'
+</script>
+
 <script lang="ts">
   import { onMount } from 'svelte'
   import {
@@ -11,6 +15,8 @@
   import { formatBytes } from '../../lib/format'
   import Icon from '../shared/Icon.svelte'
   import AboutSection from './AboutSection.svelte'
+  import DatabaseSnapshots from './DatabaseSnapshots.svelte'
+  import RecoverySettings from './RecoverySettings.svelte'
   import DetectionSettingsFields from './DetectionSettingsFields.svelte'
   import TimeFormatChoice from './TimeFormatChoice.svelte'
   import { setDetectionDefaults } from '../../lib/stores/recordingSettings.svelte'
@@ -30,7 +36,14 @@
     setSeenAfterSeconds,
   } from '../../lib/stores/reviewPrefs.svelte'
 
-  let { onClose }: { onClose: () => void } = $props()
+  let {
+    onClose,
+    initialTab = 'general',
+  }: {
+    onClose: () => void
+    // The tab the dialog opens on (the integrity notice opens Database).
+    initialTab?: TabId
+  } = $props()
 
   const THEME_OPTIONS: { mode: ThemeMode; label: string; icon: string }[] = [
     { mode: 'system', label: 'System', icon: 'monitor' },
@@ -39,15 +52,16 @@
     { mode: 'bw', label: 'Black & White', icon: 'contrast' },
   ]
 
-  type TabId = 'general' | 'review' | 'appearance' | 'database' | 'about'
   const TABS: { id: TabId; label: string; icon: string }[] = [
     { id: 'general', label: 'Detection defaults', icon: 'settings' },
     { id: 'review', label: 'Review', icon: 'check-circle' },
     { id: 'appearance', label: 'Appearance', icon: 'monitor' },
     { id: 'database', label: 'Database', icon: 'folder' },
+    { id: 'recovery', label: 'Recovery', icon: 'history' },
     { id: 'about', label: 'About', icon: 'info' },
   ]
-  let activeTab: TabId = $state('general')
+  // svelte-ignore state_referenced_locally
+  let activeTab: TabId = $state(initialTab)
 
   // Graph opening window: applied as soon as a valid value is entered, like
   // the theme — it only affects the next file/channel the graph loads.
@@ -113,7 +127,8 @@
 
   // Danger zone: a separate, nested confirm dialog (see the template below)
   // gates the actual delete behind an explicit second click, since this
-  // action is irreversible and wipes every file's review progress at once.
+  // wipes every file's review progress at once (undone only by restoring the
+  // snapshot it is kept as first).
   let showDeleteDbConfirm: boolean = $state(false)
   type DeleteDbState = 'idle' | 'deleting'
   let deleteDbState: DeleteDbState = $state('idle')
@@ -458,13 +473,15 @@
             {/if}
           </fieldset>
 
+          <DatabaseSnapshots />
+
           <fieldset class="danger-zone">
             <legend>Danger zone</legend>
             <p class="field-group-note">
-              Permanently erases every saved beat detection, review decision,
-              manual edit, and bad-data mark for every file. Your original
-              recordings on disk are never touched — only this app's own saved
-              review progress, which cannot be recovered afterwards.
+              Erases every saved beat detection, review decision, manual edit,
+              and bad-data mark for every file, and starts an empty database.
+              Your original recordings on disk are never touched. The database
+              is kept first as a snapshot (above), so it can be restored.
             </p>
             <button
               type="button"
@@ -475,6 +492,10 @@
               <Icon name="trash" size={14} /> Delete database
             </button>
           </fieldset>
+        </div>
+      {:else if activeTab === 'recovery'}
+        <div class="tab-panel" data-testid="settings-panel-recovery" role="tabpanel">
+          <RecoverySettings />
         </div>
       {:else}
         <div class="tab-panel" data-testid="settings-panel-about" role="tabpanel">
@@ -548,14 +569,15 @@
         <h3>Delete the database?</h3>
       </div>
       <p>
-        This permanently deletes <strong>every file's</strong> saved beat
-        detections, confirmed/rejected review decisions, manually added or
-        removed beats, and bad-data marks, then starts a brand-new, empty
-        database in its place.
+        This deletes <strong>every file's</strong> saved beat detections,
+        confirmed/rejected review decisions, manually added or removed beats,
+        and bad-data marks, then starts a brand-new, empty database in its
+        place.
       </p>
       <p class="text-muted">
         Your original recording files are not touched or deleted — only this
-        app's own review history. <strong>This cannot be undone.</strong>
+        app's own review history. The database is kept as a snapshot first:
+        restore it from Settings › Database › Snapshots to undo this.
       </p>
       {#if deleteDbError}
         <p data-testid="delete-database-error" class="text-danger">{deleteDbError}</p>

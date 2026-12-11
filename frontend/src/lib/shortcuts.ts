@@ -21,3 +21,24 @@ export function shouldIgnoreShortcut(event: KeyboardEvent): boolean {
   // A dialog is modal by definition: while one is open it owns the keyboard.
   return document.querySelector('[role="dialog"]') !== null
 }
+
+/**
+ * Undo / Redo from the keyboard: Ctrl+Z (Cmd+Z on a Mac), Ctrl+Shift+Z and
+ * Ctrl+Y. Null for any other key, and while the keystroke belongs to
+ * something else: a text field (its own undo) or an open dialog.
+ */
+export function undoShortcut(event: KeyboardEvent): 'undo' | 'redo' | null {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return null
+  const key = event.key.toLowerCase()
+  let which: 'undo' | 'redo' | null = null
+  if (key === 'z') which = event.shiftKey ? 'redo' : 'undo'
+  else if (key === 'y' && !event.shiftKey) which = 'redo'
+  if (which === null) return null
+  const target = event.target as HTMLElement | null
+  if (target) {
+    const tag = target.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return null
+  }
+  if (document.querySelector('[role="dialog"]') !== null) return null
+  return which
+}

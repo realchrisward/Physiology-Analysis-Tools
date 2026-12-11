@@ -2,7 +2,18 @@ import os
 
 import pytest
 
+from backend import db
+
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_database(tmp_path, monkeypatch):
+    """Every app a test creates uses a database of its own, never the user's
+    real one in ~/.physiology_analysis_tools (opening that one can upgrade
+    its schema and take snapshots next to it)."""
+    path = str(tmp_path / "state.db")
+    monkeypatch.setattr(db, "default_db_path", lambda: path)
 
 
 @pytest.fixture

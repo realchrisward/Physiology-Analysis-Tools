@@ -2,7 +2,6 @@ import { afterReviewChange } from '../reviewChanges'
 import { apiGet, apiPost } from './http'
 import type {
   ReportApplyResult,
-  ReportBackupChoice,
   ReportBeatResult,
   ReportCandidatesResult,
   ReportLoadResult,
@@ -17,24 +16,15 @@ export function loadReport(recordingPath: string, reportPath: string): Promise<R
 
 /**
  * Replaces the recording's saved review with the attached report (which must
- * still be `reportPath`), saving its beats against `channel`. The report is
- * detached afterwards.
+ * still be `reportPath`), saving its beats against `channel`. The review it
+ * replaces is kept in version history. The report is detached afterwards.
  */
-export function applyReport(
-  recordingPath: string,
-  reportPath: string,
-  channel: string,
-  backup: ReportBackupChoice,
-  // How long a backup ('keep') is kept, in days.
-  backupDays: number = 7,
-): Promise<ReportApplyResult> {
+export function applyReport(recordingPath: string, reportPath: string, channel: string): Promise<ReportApplyResult> {
   return afterReviewChange(
     apiPost('/reports/apply', 'POST', {
       recording_path: recordingPath,
       report_path: reportPath,
       channel,
-      backup,
-      backup_days: backupDays,
     }),
     recordingPath,
   )

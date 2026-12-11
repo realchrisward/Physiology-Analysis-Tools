@@ -52,6 +52,14 @@
       ],
     },
     {
+      title: 'Undo and redo',
+      items: [
+        { keys: ['Ctrl', 'Z'], joiner: '+', action: 'Undo the last review change' },
+        { keys: ['Ctrl', 'Shift', 'Z'], joiner: '+', action: 'Redo' },
+        { keys: ['Ctrl', 'Y'], joiner: '+', action: 'Redo' },
+      ],
+    },
+    {
       title: 'Anywhere',
       items: [
         { keys: ['Ctrl', 'K'], joiner: '+', action: 'Filter the file list' },

@@ -12,7 +12,7 @@ import scipy.signal
 from fastapi import APIRouter, Request
 
 from backend import recording_settings
-from backend import db
+from backend import actions, db
 from backend.locks import path_lock
 from backend.models import (
     BeatAddRequest,
@@ -298,6 +298,7 @@ def _add_beat_locked(payload: BeatAddRequest, request: Request) -> BeatAddResult
         hr = 60.0 / rr
         r_amplitude = float(values[idx] * ctx["sign"])
 
+        capture = actions.Capture(conn, file_row["id"], (new_ts, new_ts))
         added_at = db.record_manual_add(
             conn, file_row["id"], new_ts, r_amplitude, SAME_BEAT_S
         )
@@ -335,6 +336,15 @@ def _add_beat_locked(payload: BeatAddRequest, request: Request) -> BeatAddResult
             new_df.loc[mask, "RR"] = row_rr
             new_df.loc[mask, "HR"] = row_hr
         request.app.state.beat_cache[payload.path] = new_df
+
+        actions.record(
+            conn,
+            file_row,
+            "add_beat",
+            actions.beat_target(new_ts),
+            capture,
+            after=actions.beat_state({"review_state": "unreviewed"}),
+        )
 
         return BeatAddResult(
             status="ok",

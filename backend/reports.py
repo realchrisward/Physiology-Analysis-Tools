@@ -35,7 +35,8 @@ import pandas as pd
 from fastapi import APIRouter, Request
 
 from backend import recording_settings
-from backend import categories, db
+from backend import actions, categories, db, versions
+from backend.db_routes import version_info
 from backend.locks import bump_beat_epoch, path_lock
 from backend.models import (
     ArrhythmiaSettingsModel,
@@ -56,7 +57,6 @@ from backend.models import (
     ReportUnloadRequest,
     ReportUnloadResult,
     ReportWindowResult,
-    ReviewBackupInfo,
 )
 
 router = APIRouter(prefix="/reports", tags=["reports"])
@@ -1716,16 +1716,11 @@ def _beat_frame_from_report(
     return frame, skipped_outside
 
 
-def _backup_info(conn, row) -> ReviewBackupInfo | None:
-    details = db.backup_details(conn, row)
-    return ReviewBackupInfo(**details) if details else None
-
-
 @router.post("/apply", response_model=ReportApplyResult)
 def apply_report(payload: ReportApplyRequest, request: Request) -> ReportApplyResult:
     """Replace the recording's saved review with the attached report's beats,
-    decisions and bad-data marks, optionally keeping a backup of what was
-    saved. The report is detached afterwards: it is now the review.
+    decisions and bad-data marks, keeping what was saved as a version first.
+    The report is detached afterwards: it is now the review.
 
     Holds the path's lock throughout, so no edit, review action, arrhythmia
     run or detection result can land between reading the old state and
@@ -1768,17 +1763,20 @@ def _apply_report_locked(payload: ReportApplyRequest, state) -> ReportApplyResul
 
     conn = db.connect(state.db_path)
     try:
-        db.purge_expired_backups(conn)
-        # One write transaction from the first read on, so the backup is of
+        # One write transaction from the first read on, so the version is of
         # exactly what gets replaced.
         conn.execute("BEGIN IMMEDIATE")
-        backup = None
+        kept = None
         file_row = db.get_file_row(conn, path, imported.size, imported.modified_time)
         if file_row is not None:
-            # A backup of nothing would only restore an empty review later.
-            if payload.backup == "keep" and db.has_saved_review(conn, file_row["id"]):
-                backup = db.create_backup(
-                    conn, file_row, payload.report_path, db.backup_days(payload.backup_days)
+            # A version of nothing would only restore an empty review later.
+            if db.has_saved_review(conn, file_row["id"]):
+                kept = versions.create_version(
+                    conn,
+                    file_row,
+                    versions.KIND_EVENT,
+                    versions.REASON_REPORT,
+                    replaced_by=payload.report_path,
                 )
             db.clear_file_rows(conn, file_row["id"])
         file_id = db.upsert_file(
@@ -1846,8 +1844,11 @@ def _apply_report_locked(payload: ReportApplyRequest, state) -> ReportApplyResul
                     for row in added.itertuples()
                 ],
             )
+        actions.record_bulk(
+            conn, (path, imported.size, imported.modified_time), versions.REASON_REPORT, kept, commit=False
+        )
         conn.commit()
-        backup_info = _backup_info(conn, backup)
+        kept_info = version_info(conn, kept, state.db_path)
     except Exception as e:
         conn.rollback()
         return ReportApplyResult(status="error", error=f"Could not save the review: {e}")
@@ -1872,5 +1873,5 @@ def _apply_report_locked(payload: ReportApplyRequest, state) -> ReportApplyResul
         skipped_outside=skipped_outside,
         mean_hr=float(frame["HR"].mean()) if count else None,
         duration=float(frame["ts"].iloc[-1] - frame["ts"].iloc[0]) if count else None,
-        backup=backup_info,
+        version=kept_info,
     )

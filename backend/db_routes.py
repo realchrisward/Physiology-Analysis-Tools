@@ -14,7 +14,7 @@ from physiology_analysis_tools.modules import (
 )
 
 from backend import recording_settings
-from backend import beat_editing, categories, db
+from backend import actions, beat_editing, categories, db, versions
 from backend.locks import bump_beat_epoch, path_lock
 from backend.models import (
     ARRHYTHMIA_RANGE_NOTE_MAX_LENGTH,
@@ -57,9 +57,8 @@ from backend.models import (
     PersistedBeat,
     ReportRequest,
     ReportResult,
-    RestoreBackupRequest,
-    RestoreBackupResult,
-    ReviewBackupInfo,
+    ReviewAction,
+    ReviewVersionInfo,
 )
 
 router = APIRouter(prefix="/files", tags=["persistence"])
@@ -143,13 +142,12 @@ def get_file_state(path: str, request: Request) -> FileStateResult:
         if row is None:
             # Nothing saved for the file as it is now. Say so if there is a
             # review of an earlier version of it (the file was saved again on
-            # disk), and a backup (Start fresh keeps one).
-            backups = _backups(conn, path, imported)
+            # disk), and its version history (Start fresh keeps one).
             return FileStateResult(
                 status="ok",
                 found=False,
-                backup=backups[0] if backups else None,
-                backups=backups,
+                versions=version_infos(conn, path, imported, request.app.state.db_path),
+                **_undo_fields(conn, (path, imported.size, imported.modified_time)),
                 previous_version=_previous_version(
                     conn, db.previous_version_row(conn, path, imported.size, imported.modified_time)
                 ),
@@ -245,7 +243,6 @@ def get_file_state(path: str, request: Request) -> FileStateResult:
             else None
         )
 
-        backups = _backups(conn, path, imported)
         return FileStateResult(
             status="ok",
             found=True,
@@ -257,13 +254,22 @@ def get_file_state(path: str, request: Request) -> FileStateResult:
             arrhythmia_settings=arrhythmia_settings,
             source_report=row["source_report"],
             source_report_at=row["source_report_at"],
-            backup=backups[0] if backups else None,
-            backups=backups,
+            versions=version_infos(conn, path, imported, request.app.state.db_path),
+            **_undo_fields(conn, (path, imported.size, imported.modified_time)),
         )
     except Exception as e:
         return FileStateResult(status="error", error=str(e))
     finally:
         conn.close()
+
+
+def _undo_fields(conn, key) -> dict:
+    """What Undo and Redo would do now, for a response."""
+    now = actions.undo_state(conn, key)
+    return {
+        "undo": ReviewAction(**now["undo"]) if now["undo"] else None,
+        "redo": ReviewAction(**now["redo"]) if now["redo"] else None,
+    }
 
 
 def _cache_frame(beat_rows) -> pd.DataFrame:
@@ -293,16 +299,17 @@ def _cache_frame(beat_rows) -> pd.DataFrame:
     return cache_df
 
 
-def _backup_info(conn, row) -> ReviewBackupInfo | None:
-    details = db.backup_details(conn, row)
-    return ReviewBackupInfo(**details) if details else None
+def version_info(conn, row, db_path: str, newest_id: int | None = None) -> ReviewVersionInfo | None:
+    """What the app shows about a version (None for none)."""
+    data = versions.info(conn, row, db_path, newest_id)
+    return ReviewVersionInfo(**data) if data else None
 
 
-def _backups(conn, path, imported) -> list[ReviewBackupInfo]:
-    return [
-        _backup_info(conn, row)
-        for row in db.list_backups(conn, path, imported.size, imported.modified_time)
-    ]
+def version_infos(conn, path, imported, db_path: str) -> list[ReviewVersionInfo]:
+    """The recording's version history, newest first."""
+    rows = versions.list_versions(conn, path, imported.size, imported.modified_time)
+    newest_id = rows[0]["id"] if rows else None
+    return [version_info(conn, row, db_path, newest_id) for row in rows]
 
 
 def _previous_version(conn, row) -> PreviousVersionInfo | None:
@@ -332,7 +339,8 @@ def _previous_version(conn, row) -> PreviousVersionInfo | None:
 def adopt_previous_version(payload: AdoptPreviousRequest, request: Request) -> AdoptPreviousResult:
     """Continue the review saved for an earlier version of the file (it was
     saved again on disk since): it becomes the review of the file as it is
-    now, with its backups. The screen then reloads it like any saved review."""
+    now, with its version history. The screen then reloads it like any saved
+    review."""
     with path_lock(payload.path):
         imported = request.app.state.imported_files.get(payload.path)
         if imported is None or imported.status != "ok":
@@ -357,18 +365,16 @@ def adopt_previous_version(payload: AdoptPreviousRequest, request: Request) -> A
 @router.get("/state/summary", response_model=FileStateSummaryResult)
 def get_file_state_summary(path: str, request: Request) -> FileStateSummaryResult:
     """How much review work is saved for a file (counts only) and whether a
-    backup of an earlier review exists: what replacing it would discard."""
+    many versions of it are kept: what replacing it would discard."""
     imported = request.app.state.imported_files.get(path)
     if imported is None or imported.status != "ok":
         return FileStateSummaryResult(status="error", error=f"File not imported: {path}")
     conn = db.connect(request.app.state.db_path)
     try:
-        backup = _backup_info(
-            conn, db.latest_backup(conn, path, imported.size, imported.modified_time)
-        )
+        kept = len(versions.list_versions(conn, path, imported.size, imported.modified_time))
         row = db.get_file_row(conn, path, imported.size, imported.modified_time)
         if row is None:
-            return FileStateSummaryResult(status="ok", found=False, backup=backup)
+            return FileStateSummaryResult(status="ok", found=False, versions=kept)
         counts = conn.execute(
             "SELECT COUNT(*) AS beats, "
             "COALESCE(SUM(review_state != 'unreviewed'), 0) AS reviewed, "
@@ -393,7 +399,7 @@ def get_file_state_summary(path: str, request: Request) -> FileStateSummaryResul
             arrhythmia_ranges=ranges,
             source_report=row["source_report"],
             source_report_at=row["source_report_at"],
-            backup=backup,
+            versions=kept,
         )
     except Exception as e:
         return FileStateSummaryResult(status="error", error=str(e))
@@ -458,61 +464,6 @@ def get_file_summaries(
         return FileSummariesResult(status="error", error=str(e))
     finally:
         conn.close()
-
-
-@router.post("/state/restore-backup", response_model=RestoreBackupResult)
-def restore_backup(payload: RestoreBackupRequest, request: Request) -> RestoreBackupResult:
-    """Put back the newest unexpired backup (the review a report replaced).
-    What is saved now is backed up first, so this is a swap, not a loss
-    (`kept`). The in-memory beats become the restored ones."""
-    with path_lock(payload.path):
-        state = request.app.state
-        imported = state.imported_files.get(payload.path)
-        if imported is None or imported.status != "ok":
-            return RestoreBackupResult(
-                status="error", error=f"File not imported: {payload.path}"
-            )
-        conn = db.connect(state.db_path)
-        try:
-            backup = db.latest_backup(
-                conn, payload.path, imported.size, imported.modified_time
-            )
-            if payload.backup_id is not None:
-                backup = next(
-                    (
-                        row
-                        for row in db.list_backups(
-                            conn, payload.path, imported.size, imported.modified_time
-                        )
-                        if row["id"] == payload.backup_id
-                    ),
-                    None,
-                )
-            if backup is None:
-                return RestoreBackupResult(
-                    status="error",
-                    error="There is no backup to restore (it may have expired).",
-                )
-            file_id, kept = db.restore_backup(conn, backup, db.backup_days(payload.days))
-            kept_info = _backup_info(conn, kept)
-            beat_rows = conn.execute(
-                "SELECT * FROM beats WHERE file_id=? ORDER BY ts", (file_id,)
-            ).fetchall()
-        except Exception as e:
-            return RestoreBackupResult(status="error", error=str(e))
-        finally:
-            conn.close()
-        # The restored review is the recording's beats now (none: nothing
-        # detected yet, as when the backup was taken).
-        if beat_rows:
-            state.beat_cache[payload.path] = _cache_frame(beat_rows)
-        else:
-            state.beat_cache.pop(payload.path, None)
-        state.typical_rr_cache.pop(payload.path, None)
-        getattr(state, "fresh_beats", set()).discard(payload.path)
-        recording_settings.forget_used(state, payload.path)
-        bump_beat_epoch(state, payload.path)
-        return RestoreBackupResult(status="ok", kept=kept_info)
 
 
 def _to_bool(value: int | None) -> bool | None:
@@ -660,9 +611,9 @@ def _persist_beats_locked(
             and existing["channel"] != payload.channel
         )
         # Anything of the saved review these beats can't carry (a reviewed beat
-        # no longer found, or a whole other channel's review) is backed up
-        # first and reported, never dropped silently.
-        backup = None
+        # no longer found, or a whole other channel's review) is kept as a
+        # version first and reported, never dropped silently.
+        kept = None
         if existing is not None:
             saved_review = db.load_review_state(conn, existing["id"])
             lost = (
@@ -671,10 +622,11 @@ def _persist_beats_locked(
                 else len(db.carry_review(beat_df, saved_review).dropped)
             )
             if lost > 0:
-                backup = db.create_backup(
+                kept = versions.create_version(
                     conn,
                     existing,
-                    db.BACKUP_REASON_CHANNEL if switching else db.BACKUP_REASON_REDETECT,
+                    versions.KIND_EVENT,
+                    versions.REASON_CHANNEL if switching else versions.REASON_REDETECT,
                 )
         provenance = {}
         # Likewise the arrhythmia settings: those of the last run, else the
@@ -721,9 +673,19 @@ def _persist_beats_locked(
         carried = db.replace_beats(
             conn, file_id, beat_df, commit=False, carry=not switching
         )
+        if kept is not None:
+            # The review lost what these beats could not carry: undo stops
+            # here and offers the version kept of it.
+            actions.record_bulk(
+                conn,
+                (payload.path, imported.size, imported.modified_time),
+                kept["reason"],
+                kept,
+                commit=False,
+            )
         conn.commit()
         fresh_beats.discard(payload.path)
-        backup_info = _backup_info(conn, backup)
+        kept_info = version_info(conn, kept, request.app.state.db_path)
 
         # Sync review_state/reassigned_category/uncertain onto the
         # beat_cache[path] DataFrame `/beats/window` reads from —
@@ -745,7 +707,7 @@ def _persist_beats_locked(
             review_carried=len(carried.state),
             review_dropped=len(carried.dropped),
             previous_channel=existing["channel"] if switching else None,
-            backup=backup_info,
+            version=kept_info,
         )
     except Exception as e:
         conn.rollback()
@@ -830,6 +792,9 @@ def _update_beat_category_locked(
                 error="No persisted data for this file — run POST /files/beats first",
             )
 
+        capture = actions.Capture(
+            conn, file_row["id"], (payload.ts, payload.ts), neighbours=False
+        )
         try:
             updated = db.update_beat_category(
                 conn,
@@ -880,6 +845,16 @@ def _update_beat_category_locked(
                 new_df.loc[mask, "uncertain"] = bool(updated["uncertain"])
                 request.app.state.beat_cache[payload.path] = new_df
 
+        actions.record(
+            conn,
+            file_row,
+            payload.action,
+            actions.beat_target(updated["ts"]),
+            capture,
+            before=actions.beat_state(capture.row_before("beats", updated["ts"])),
+            after=actions.beat_state(updated),
+        )
+
         return CategoryUpdateResult(
             status="ok",
             ts=updated["ts"],
@@ -927,6 +902,7 @@ def _delete_beat_locked(payload: BeatDeleteRequest, request: Request) -> BeatDel
                 error="No persisted data for this file - run POST /files/beats first",
             )
 
+        capture = actions.Capture(conn, file_row["id"], (payload.ts, payload.ts))
         if not db.delete_beat(conn, file_row["id"], payload.ts):
             return BeatDeleteResult(
                 status="error", error="No beat found at this timestamp"
@@ -947,6 +923,15 @@ def _delete_beat_locked(payload: BeatDeleteRequest, request: Request) -> BeatDel
                 remaining.loc[remaining["ts"] == fix_ts, "HR"] = fix_hr
                 db.update_beat_rr_hr(conn, file_row["id"], fix_ts, fix_rr, fix_hr)
             request.app.state.beat_cache[payload.path] = remaining
+
+        actions.record(
+            conn,
+            file_row,
+            "delete_beat",
+            actions.beat_target(payload.ts),
+            capture,
+            before=actions.beat_state(capture.row_before("beats", payload.ts)),
+        )
 
         return BeatDeleteResult(status="ok")
     except Exception as e:
@@ -983,20 +968,29 @@ def _discard_file_state_locked(
         file_row = db.get_file_row(
             conn, payload.path, imported.size, imported.modified_time
         )
-        backup = None
+        kept = None
         if file_row is not None:
-            # Starting fresh is undoable: the discarded review is backed up
-            # (Restore backup brings it back) when it had anything in it.
+            # Starting fresh is undoable: the discarded review is kept as a
+            # version (Version history brings it back) when it had anything.
             if db.has_saved_review(conn, file_row["id"]):
-                backup = db.create_backup(conn, file_row, db.BACKUP_REASON_FRESH)
+                kept = versions.create_version(
+                    conn, file_row, versions.KIND_EVENT, versions.REASON_FRESH
+                )
+            actions.record_bulk(
+                conn,
+                (payload.path, imported.size, imported.modified_time),
+                versions.REASON_FRESH,
+                kept,
+                commit=False,
+            )
             db.delete_file_state(conn, file_row["id"])
-        backup_info = _backup_info(conn, backup)
+        kept_info = version_info(conn, kept, request.app.state.db_path)
 
         request.app.state.beat_cache.pop(payload.path, None)
 
         # Nothing persisted in the first place is a successful no-op, not an
         # error: the caller's intent ("leave me with a clean slate") holds.
-        return DiscardStateResult(status="ok", backup=backup_info)
+        return DiscardStateResult(status="ok", version=kept_info)
     except Exception as e:
         return DiscardStateResult(status="error", error=str(e))
     finally:
@@ -1005,6 +999,13 @@ def _discard_file_state_locked(
 
 @router.post("/bad-data", response_model=BadDataAddResult)
 def add_bad_data(payload: BadDataAddRequest, request: Request) -> BadDataAddResult:
+    # Under the path's lock, so the action log records exactly what this
+    # change did (see backend/actions.py).
+    with path_lock(payload.path):
+        return _add_bad_data_locked(payload, request)
+
+
+def _add_bad_data_locked(payload: BadDataAddRequest, request: Request) -> BadDataAddResult:
     imported = request.app.state.imported_files.get(payload.path)
     if imported is None or imported.status != "ok":
         return BadDataAddResult(
@@ -1016,7 +1017,16 @@ def add_bad_data(payload: BadDataAddRequest, request: Request) -> BadDataAddResu
         file_id = db.upsert_file(
             conn, payload.path, imported.size, imported.modified_time
         )
+        capture = actions.Capture(conn, file_id)
         row = db.add_bad_data_mark(conn, file_id, payload.start, payload.stop)
+        actions.record(
+            conn,
+            db.get_file_row(conn, payload.path, imported.size, imported.modified_time),
+            "add_mark",
+            actions.mark_target(row["id"]),
+            capture,
+            after=actions.mark_state(row),
+        )
         return BadDataAddResult(status="ok", mark=_mark_model(row))
     except Exception as e:
         return BadDataAddResult(status="error", error=str(e))
@@ -1025,9 +1035,14 @@ def add_bad_data(payload: BadDataAddRequest, request: Request) -> BadDataAddResu
 
 
 @router.patch("/bad-data", response_model=BadDataUpdateResult)
-def update_bad_data(
-    payload: BadDataUpdateRequest, request: Request
-) -> BadDataUpdateResult:
+def update_bad_data(payload: BadDataUpdateRequest, request: Request) -> BadDataUpdateResult:
+    # Under the path's lock, so the action log records exactly what this
+    # change did (see backend/actions.py).
+    with path_lock(payload.path):
+        return _update_bad_data_locked(payload, request)
+
+
+def _update_bad_data_locked(payload: BadDataUpdateRequest, request: Request) -> BadDataUpdateResult:
     imported = request.app.state.imported_files.get(payload.path)
     if imported is None or imported.status != "ok":
         return BadDataUpdateResult(
@@ -1044,6 +1059,7 @@ def update_bad_data(
                 status="error", error="No persisted data for this file"
             )
 
+        capture = actions.Capture(conn, file_row["id"])
         row = db.update_bad_data_mark(
             conn, file_row["id"], payload.id, payload.start, payload.stop
         )
@@ -1051,6 +1067,15 @@ def update_bad_data(
             return BadDataUpdateResult(
                 status="error", error="No bad-data mark with this id"
             )
+        actions.record(
+            conn,
+            file_row,
+            "move_mark",
+            actions.mark_target(payload.id),
+            capture,
+            before=actions.mark_state(capture.row_before("bad_data_marks", payload.id)),
+            after=actions.mark_state(row),
+        )
 
         return BadDataUpdateResult(status="ok", mark=_mark_model(row))
     except Exception as e:
@@ -1060,9 +1085,14 @@ def update_bad_data(
 
 
 @router.delete("/bad-data", response_model=BadDataDeleteResult)
-def delete_bad_data(
-    payload: BadDataDeleteRequest, request: Request
-) -> BadDataDeleteResult:
+def delete_bad_data(payload: BadDataDeleteRequest, request: Request) -> BadDataDeleteResult:
+    # Under the path's lock, so the action log records exactly what this
+    # change did (see backend/actions.py).
+    with path_lock(payload.path):
+        return _delete_bad_data_locked(payload, request)
+
+
+def _delete_bad_data_locked(payload: BadDataDeleteRequest, request: Request) -> BadDataDeleteResult:
     imported = request.app.state.imported_files.get(payload.path)
     if imported is None or imported.status != "ok":
         return BadDataDeleteResult(
@@ -1079,11 +1109,20 @@ def delete_bad_data(
                 status="error", error="No persisted data for this file"
             )
 
+        capture = actions.Capture(conn, file_row["id"])
         deleted = db.delete_bad_data_mark(conn, file_row["id"], payload.id)
         if not deleted:
             return BadDataDeleteResult(
                 status="error", error="No bad-data mark with this id"
             )
+        actions.record(
+            conn,
+            file_row,
+            "delete_mark",
+            actions.mark_target(payload.id),
+            capture,
+            before=actions.mark_state(capture.row_before("bad_data_marks", payload.id)),
+        )
 
         return BadDataDeleteResult(status="ok")
     except Exception as e:
@@ -1093,11 +1132,16 @@ def delete_bad_data(
 
 
 @router.post("/arrhythmia-ranges", response_model=ArrhythmiaRangeResult)
-def add_arrhythmia_range(
-    payload: ArrhythmiaRangeAddRequest, request: Request
-) -> ArrhythmiaRangeResult:
+def add_arrhythmia_range(payload: ArrhythmiaRangeAddRequest, request: Request) -> ArrhythmiaRangeResult:
     """Mark an arrhythmia episode from one beat to another. The beats inside
     are not changed: the range is a note about the rhythm over that time."""
+    # Under the path's lock, so the action log records exactly what this
+    # change did (see backend/actions.py).
+    with path_lock(payload.path):
+        return _add_arrhythmia_range_locked(payload, request)
+
+
+def _add_arrhythmia_range_locked(payload: ArrhythmiaRangeAddRequest, request: Request) -> ArrhythmiaRangeResult:
     imported = request.app.state.imported_files.get(payload.path)
     if imported is None or imported.status != "ok":
         return ArrhythmiaRangeResult(
@@ -1115,8 +1159,17 @@ def add_arrhythmia_range(
         file_id = db.upsert_file(
             conn, payload.path, imported.size, imported.modified_time
         )
+        capture = actions.Capture(conn, file_id)
         row = db.add_arrhythmia_range(
             conn, file_id, payload.start, payload.stop, chosen, payload.uncertain, note
+        )
+        actions.record(
+            conn,
+            db.get_file_row(conn, payload.path, imported.size, imported.modified_time),
+            "add_range",
+            actions.range_target(row["id"]),
+            capture,
+            after=actions.range_state(row),
         )
         return ArrhythmiaRangeResult(status="ok", range=_range_model(row))
     except Exception as e:
@@ -1126,10 +1179,15 @@ def add_arrhythmia_range(
 
 
 @router.patch("/arrhythmia-ranges", response_model=ArrhythmiaRangeResult)
-def update_arrhythmia_range(
-    payload: ArrhythmiaRangeUpdateRequest, request: Request
-) -> ArrhythmiaRangeResult:
+def update_arrhythmia_range(payload: ArrhythmiaRangeUpdateRequest, request: Request) -> ArrhythmiaRangeResult:
     """Change an arrhythmia range: only the fields sent change."""
+    # Under the path's lock, so the action log records exactly what this
+    # change did (see backend/actions.py).
+    with path_lock(payload.path):
+        return _update_arrhythmia_range_locked(payload, request)
+
+
+def _update_arrhythmia_range_locked(payload: ArrhythmiaRangeUpdateRequest, request: Request) -> ArrhythmiaRangeResult:
     imported = request.app.state.imported_files.get(payload.path)
     if imported is None or imported.status != "ok":
         return ArrhythmiaRangeResult(
@@ -1171,6 +1229,7 @@ def update_arrhythmia_range(
                     )
                 except ValueError as e:
                     return ArrhythmiaRangeResult(status="error", error=str(e))
+        capture = actions.Capture(conn, file_row["id"])
         row = db.update_arrhythmia_range(
             conn,
             file_row["id"],
@@ -1185,6 +1244,15 @@ def update_arrhythmia_range(
             return ArrhythmiaRangeResult(
                 status="error", error="No arrhythmia range with this id"
             )
+        actions.record(
+            conn,
+            file_row,
+            "edit_range",
+            actions.range_target(payload.id),
+            capture,
+            before=actions.range_state(capture.row_before("arrhythmia_ranges", payload.id)),
+            after=actions.range_state(row),
+        )
         return ArrhythmiaRangeResult(status="ok", range=_range_model(row))
     except Exception as e:
         return ArrhythmiaRangeResult(status="error", error=str(e))
@@ -1193,9 +1261,14 @@ def update_arrhythmia_range(
 
 
 @router.delete("/arrhythmia-ranges", response_model=ArrhythmiaRangeDeleteResult)
-def delete_arrhythmia_range(
-    payload: ArrhythmiaRangeDeleteRequest, request: Request
-) -> ArrhythmiaRangeDeleteResult:
+def delete_arrhythmia_range(payload: ArrhythmiaRangeDeleteRequest, request: Request) -> ArrhythmiaRangeDeleteResult:
+    # Under the path's lock, so the action log records exactly what this
+    # change did (see backend/actions.py).
+    with path_lock(payload.path):
+        return _delete_arrhythmia_range_locked(payload, request)
+
+
+def _delete_arrhythmia_range_locked(payload: ArrhythmiaRangeDeleteRequest, request: Request) -> ArrhythmiaRangeDeleteResult:
     imported = request.app.state.imported_files.get(payload.path)
     if imported is None or imported.status != "ok":
         return ArrhythmiaRangeDeleteResult(
@@ -1211,10 +1284,19 @@ def delete_arrhythmia_range(
             return ArrhythmiaRangeDeleteResult(
                 status="error", error="No persisted data for this file"
             )
+        capture = actions.Capture(conn, file_row["id"])
         if not db.delete_arrhythmia_range(conn, file_row["id"], payload.id):
             return ArrhythmiaRangeDeleteResult(
                 status="error", error="No arrhythmia range with this id"
             )
+        actions.record(
+            conn,
+            file_row,
+            "delete_range",
+            actions.range_target(payload.id),
+            capture,
+            before=actions.range_state(capture.row_before("arrhythmia_ranges", payload.id)),
+        )
         return ArrhythmiaRangeDeleteResult(status="ok")
     except Exception as e:
         return ArrhythmiaRangeDeleteResult(status="error", error=str(e))
@@ -1400,6 +1482,38 @@ def _ranges_sheet(range_rows, ts: pd.Series) -> pd.DataFrame:
     )
 
 
+def _actions_sheet(conn, file_row) -> pd.DataFrame | None:
+    """The recording's action log, oldest first, for the report's `actions`
+    sheet (None: nothing logged)."""
+    rows = actions.all_actions(conn, (file_row["path"], file_row["size"], file_row["mtime"]))
+    if not rows:
+        return None
+    undone = {0: "", 1: "undone", 2: "undone"}
+
+    def target_text(row):
+        if row["action"] == actions.ACTION_BULK:
+            return ""
+        return row["target"] or ""
+
+    return pd.DataFrame(
+        [
+            {
+                "at": _local_or_blank(row["at"]),
+                "user": row["user"],
+                "action": row["action"] if row["action"] != actions.ACTION_BULK else f"replaced ({row['target']})",
+                "target": target_text(row),
+                "before": actions.describe(row["target"], json.loads(row["before"]) if row["before"] else None),
+                "after": actions.describe(row["target"], json.loads(row["after"]) if row["after"] else None),
+                "undone": undone.get(row["undone"], ""),
+                "ref": row["ref"],
+                "id": row["id"],
+                "app_version": row["app_version"],
+            }
+            for row in rows
+        ]
+    ).astype({"ref": "Int64"})
+
+
 def _marked_seconds(bad_data_df: pd.DataFrame) -> float:
     """Total time covered by the bad-data marks; overlapping marks count once."""
     total, covered_to = 0.0, -np.inf
@@ -1548,8 +1662,19 @@ def generate_report(payload: ReportRequest, request: Request) -> ReportResult:
                 status="error",
                 error="No persisted data for this file — run POST /files/beats first",
             )
+        return write_report(request, payload.path, imported, conn, file_row, payload.output_path)
+    except Exception as e:
+        return ReportResult(status="error", error=str(e))
+    finally:
+        conn.close()
 
-        output_dir = os.path.dirname(payload.output_path) or "."
+
+def write_report(request: Request, path: str, imported, conn, file_row, output_path: str) -> ReportResult:
+    """Write the review saved in `conn` for `file_row` as an .xlsx report at
+    `output_path`. `conn` may be the app's database or a throwaway one holding
+    a single version (versions.review_database)."""
+    try:
+        output_dir = os.path.dirname(output_path) or "."
         if not os.path.isdir(output_dir):
             return ReportResult(
                 status="error",
@@ -1599,13 +1724,13 @@ def generate_report(payload: ReportRequest, request: Request) -> ReportResult:
         )
 
         metadata_df = _report_metadata(
-            request, payload.path, imported, file_row, beats_df, bad_data_df, ranges_df
+            request, path, imported, file_row, beats_df, bad_data_df, ranges_df
         )
+        actions_df = _actions_sheet(conn, file_row)
 
         # The technician's chosen filename wins as-is; only defensively
         # append .xlsx if they (or a non-Electron caller) omitted it — the
         # Save As dialog's own file-type filter normally prevents this.
-        output_path = payload.output_path
         if not output_path.lower().endswith(".xlsx"):
             output_path += ".xlsx"
 
@@ -1618,6 +1743,8 @@ def generate_report(payload: ReportRequest, request: Request) -> ReportResult:
             ranges_df.to_excel(writer, sheet_name="arrhythmia_ranges", index=False)
             settings_df.to_excel(writer, sheet_name="settings", index=False)
             metadata_df.to_excel(writer, sheet_name="metadata", index=False)
+            if actions_df is not None:
+                actions_df.to_excel(writer, sheet_name="actions", index=False)
             writer.close()
         except Exception as e:
             return ReportResult(status="error", error=str(e))
@@ -1625,5 +1752,3 @@ def generate_report(payload: ReportRequest, request: Request) -> ReportResult:
         return ReportResult(status="ok", output_path=output_path)
     except Exception as e:
         return ReportResult(status="error", error=str(e))
-    finally:
-        conn.close()

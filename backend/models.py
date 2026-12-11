@@ -250,38 +250,41 @@ class ArrhythmiaRange(BaseModel):
     updated_at: str | None = None
 
 
-class ReviewBackupInfo(BaseModel):
-    """A saved review copied aside before a report replaced it (see
-    db.create_backup); restorable until `expires_at`."""
+class ReviewVersionInfo(BaseModel):
+    """A saved version of a recording's whole review (see backend/versions.py)."""
 
-    # Which backup (to restore one other than the newest).
-    id: int = 0
+    id: int
     created_at: str
-    expires_at: str
-    # How many days it is kept for (from created_at to expires_at).
-    days: int = 7
-    # The report that replaced the review this backup holds; None when the
-    # backup was made by restoring an earlier one (`made_by_restore`).
-    replaced_by: str | None = None
-    made_by_restore: bool = False
-    # Why it was made: 'report' (a report replaced the review), 'restore' (an
-    # earlier backup was restored over it), 'redetect' (beats were detected
-    # again and some reviewed beats were not found), 'channel' (another
-    # channel's beats replaced it), 'fresh' (Start fresh) or 'earlier' (the
-    # review of an earlier version of the file was continued instead).
+    # event (before an action replaced the review), checkpoint (saved
+    # automatically while it changed) or manual (saved on request).
+    kind: str = "event"
+    # event: report | restore | redetect | channel | fresh | earlier |
+    # snapshot; checkpoint: checkpoint | leave | quit; manual: manual |
+    # rebuilt (the review at a moment, from the action log).
     reason: str = "report"
-    # What the backed-up review holds.
+    # The report that replaced the review (reason report).
+    replaced_by: str | None = None
+    # The user's name for it.
+    label: str | None = None
+    pinned: bool = False
+    # What the review holds.
     beats: int = 0
     reviewed: int = 0
     # Confirmed (Arrhythmia) or rejected (Not arrhythmia).
     decided: int = 0
+    uncertain: int = 0
     bad_data_marks: int = 0
     arrhythmia_ranges: int = 0
     channel: str | None = None
     # The report that review itself came from, if it did.
     source_report: str | None = None
-    # Older unexpired backups of the same recording kept besides this one.
-    older_backups: int = 0
+    # Its stored size (shared with identical versions).
+    payload_bytes: int = 0
+    # Until when retention keeps it (None: pinned, or a checkpoint, which is
+    # thinned by age instead).
+    keep_until: str | None = None
+    # The recording's newest version (always kept).
+    newest: bool = False
 
 
 class PreviousVersionInfo(BaseModel):
@@ -298,6 +301,33 @@ class PreviousVersionInfo(BaseModel):
     channel: str | None = None
 
 
+class ReviewAction(BaseModel):
+    """One entry of a recording's action log (see backend/actions.py)."""
+
+    id: int
+    at: str
+    user: str | None = None
+    # confirm | reject | reassign | set_categories | set_uncertain | seen |
+    # clear_decision | unreview | remove_flag | add_beat | delete_beat |
+    # add_mark | move_mark | delete_mark | add_range | edit_range |
+    # delete_range | bulk | undo | redo
+    action: str
+    # beat:<ts> | mark:<id> | range:<id>; bulk: its reason (report, restore,
+    # redetect, channel, fresh, earlier).
+    target: str | None = None
+    # The target before and after (a beat's review_state, categories, flags
+    # and uncertain; a mark's span; a range's span, categories, uncertain and
+    # note). None: it did not exist.
+    before: dict | None = None
+    after: dict | None = None
+    # bulk: the version kept of the review it replaced.
+    version_id: int | None = None
+    # undo / redo: the action undone or redone.
+    ref: int | None = None
+    # Undone (Redo brings it back).
+    undone: bool = False
+
+
 class FileStateResult(BaseModel):
     status: str
     found: bool = False
@@ -311,12 +341,13 @@ class FileStateResult(BaseModel):
     # review with this report"), and when (ISO, UTC).
     source_report: str | None = None
     source_report_at: str | None = None
-    # The newest unexpired backup of an earlier review, if any, and all of
-    # them (newest first).
-    backup: ReviewBackupInfo | None = None
-    backups: list[ReviewBackupInfo] = []
+    # The recording's version history, newest first.
+    versions: list[ReviewVersionInfo] = []
     # Not found: a review saved for an earlier version of the file, if any.
     previous_version: PreviousVersionInfo | None = None
+    # What Undo and Redo would do now (see backend/actions.py).
+    undo: ReviewAction | None = None
+    redo: ReviewAction | None = None
     error: str | None = None
 
 
@@ -334,7 +365,8 @@ class FileStateSummaryResult(BaseModel):
     decided: int = 0
     source_report: str | None = None
     source_report_at: str | None = None
-    backup: ReviewBackupInfo | None = None
+    # How many versions of the review are kept.
+    versions: int = 0
     error: str | None = None
 
 
@@ -376,19 +408,154 @@ class FileSummariesResult(BaseModel):
     error: str | None = None
 
 
-class RestoreBackupRequest(BaseModel):
+class VersionPathRequest(BaseModel):
+    # The recording the version belongs to (checked against it).
     path: str
-    # The backup to restore; the newest when left out.
-    backup_id: int | None = None
-    # How long the review being swapped out is kept as a backup, in days.
-    days: int = 7
 
 
-class RestoreBackupResult(BaseModel):
+class VersionRestoreResult(BaseModel):
     status: str
     error: str | None = None
-    # The backup made of the review the restore replaced, if it had any.
-    kept: ReviewBackupInfo | None = None
+    # The version restored (it stays in the history).
+    restored: ReviewVersionInfo | None = None
+    # The version made of the review the restore replaced, if it had any.
+    kept: ReviewVersionInfo | None = None
+
+
+class VersionListResult(BaseModel):
+    status: str
+    versions: list[ReviewVersionInfo] = []
+    error: str | None = None
+
+
+class VersionCreateRequest(BaseModel):
+    path: str
+    # manual: Save a version (with an optional name); leave: the user moved
+    # to another recording (a checkpoint, only when the review changed).
+    reason: Literal["manual", "leave"] = "manual"
+    label: str | None = None
+
+
+class VersionCreateResult(BaseModel):
+    status: str
+    # None for a leave checkpoint that was not needed (nothing changed).
+    version: ReviewVersionInfo | None = None
+    error: str | None = None
+
+
+class VersionCheckpointAllRequest(BaseModel):
+    reason: Literal["quit"] = "quit"
+
+
+class VersionCheckpointAllResult(BaseModel):
+    status: str
+    made: int = 0
+    error: str | None = None
+
+
+class VersionUpdateRequest(BaseModel):
+    path: str
+    pinned: bool | None = None
+    # Sent (even null): rename; null or blank removes the name. Left out:
+    # the name stays.
+    label: str | None = None
+
+
+class VersionResult(BaseModel):
+    status: str
+    version: ReviewVersionInfo | None = None
+    error: str | None = None
+
+
+class VersionDiff(BaseModel):
+    """What restoring a version would change, against the review now."""
+
+    beats_only_in_version: int = 0
+    beats_only_now: int = 0
+    decisions_differ: int = 0
+    uncertain_differ: int = 0
+    categories_differ: int = 0
+    marks_only_in_version: int = 0
+    marks_only_now: int = 0
+    ranges_only_in_version: int = 0
+    ranges_only_now: int = 0
+    channel_differs: bool = False
+    settings_differ: bool = False
+    identical: bool = False
+
+
+class VersionDiffResult(BaseModel):
+    status: str
+    diff: VersionDiff | None = None
+    error: str | None = None
+
+
+class VersionExportRequest(BaseModel):
+    path: str
+    output_path: str
+
+
+class VersionUsageResult(BaseModel):
+    status: str
+    bytes: int = 0
+    versions: int = 0
+    recordings: int = 0
+    # The storage budget (0: none) and whether version history is above it.
+    budget_bytes: int = 0
+    over_budget: bool = False
+    # Thinning to the budget: how many checkpoints went.
+    removed: int = 0
+    error: str | None = None
+
+
+class UndoStateResult(BaseModel):
+    status: str
+    # What Undo and Redo would do now (None: nothing).
+    undo: ReviewAction | None = None
+    redo: ReviewAction | None = None
+    error: str | None = None
+
+
+class ActionListResult(BaseModel):
+    status: str
+    actions: list[ReviewAction] = []
+    error: str | None = None
+
+
+class UndoRequest(BaseModel):
+    path: str
+    # Undo: the next action replaced the whole review and the user agreed to
+    # restore the version kept before it (after a `needs_restore` answer).
+    restore: bool = False
+
+
+class UndoResult(BaseModel):
+    status: str
+    # ok: done; needs_restore: the action replaced the whole review, and is
+    # undone by restoring `version` (the review before it); error.
+    error: str | None = None
+    # The action undone or redone.
+    action: ReviewAction | None = None
+    version: ReviewVersionInfo | None = None
+    # What the screen updates: the beats now at the times it changed (a
+    # time missing: the beat is gone), and the marks and ranges when they
+    # changed.
+    beats: list[PersistedBeat] = []
+    removed_beats: list[float] = []
+    bad_data_marks: list[BadDataMark] | None = None
+    arrhythmia_ranges: list[ArrhythmiaRange] | None = None
+    # Undo / Redo now.
+    undo: ReviewAction | None = None
+    redo: ReviewAction | None = None
+
+
+class VersionAtRequest(BaseModel):
+    path: str
+    # The moment (ISO), or the log entry to go back to just before; and the
+    # name for the version made of the review then.
+    time: str | None = None
+    before_action: int | None = None
+    label: str | None = None
 
 
 class ChannelPersistRequest(BaseModel):
@@ -411,15 +578,16 @@ class PersistBeatsResult(BaseModel):
     status: str
     count: int = 0
     # Beats that were looked at or decided before and kept their review on
-    # the new beats, and those that found no beat (backed up first, see
-    # `backup`).
+    # the new beats, and those that found no beat (kept as a version first,
+    # see `version`).
     review_carried: int = 0
     review_dropped: int = 0
-    # The saved review was another channel's (now backed up, not carried).
+    # The saved review was another channel's (now kept as a version, not
+    # carried).
     previous_channel: str | None = None
-    # The backup made of the review before this save, when something of it
+    # The version made of the review before this save, when something of it
     # could not be carried over.
-    backup: ReviewBackupInfo | None = None
+    version: ReviewVersionInfo | None = None
     error: str | None = None
 
 
@@ -538,8 +706,8 @@ class DiscardStateRequest(BaseModel):
 
 class DiscardStateResult(BaseModel):
     status: str
-    # The backup made of the discarded review, if it had anything.
-    backup: ReviewBackupInfo | None = None
+    # The version made of the discarded review, if it had anything.
+    version: ReviewVersionInfo | None = None
     error: str | None = None
 
 
@@ -552,8 +720,150 @@ class AdoptPreviousResult(BaseModel):
     error: str | None = None
 
 
+class SnapshotInfo(BaseModel):
+    """A database snapshot (see backend/snapshots.py)."""
+
+    # The file name: what identifies it, with `location` and `host`.
+    name: str
+    # local: the app's own snapshot folder; second: the second location.
+    location: str = "local"
+    # The computer that made it (second location: whose subfolder it is in).
+    host: str | None = None
+    created_at: str | None = None
+    # daily | upgrade | reset | before-restore | cleanup | manual
+    reason: str
+    app_version: str | None = None
+    schema_version: int | None = None
+    recordings: int | None = None
+    beats: int | None = None
+    # The database's size, and the snapshot file's (compressed).
+    db_bytes: int | None = None
+    zip_bytes: int = 0
+    # ok: checked when made; unchecked: kept as found (the database was
+    # damaged).
+    integrity: str = "ok"
+    detail: str | None = None
+    # Whether this app can restore it (not damaged, not from a newer app).
+    restorable: bool = True
+
+
 class DatabaseResetResult(BaseModel):
     status: str
+    error: str | None = None
+    # The snapshot the deleted database was kept as.
+    snapshot: SnapshotInfo | None = None
+
+
+class RecoverySettingsModel(BaseModel):
+    daily_enabled: bool = True
+    # Daily snapshots kept, and older weeks kept one each.
+    daily_keep: int = 7
+    weekly_keep: int = 4
+    # How long the other snapshots (upgrade, reset, ...) are kept.
+    event_days: int = 90
+    # A folder finished snapshots are copied to as well.
+    second_location: str | None = None
+    # Version history (see snapshots.RecoverySettings).
+    checkpoint_minutes: int = 10
+    checkpoint_all_hours: int = 24
+    checkpoint_daily_days: int = 30
+    checkpoint_weekly_days: int = 182
+    version_event_days: int = 90
+    version_budget_mb: int = 2048
+
+
+class RecoverySettingsResult(BaseModel):
+    status: str
+    settings: RecoverySettingsModel | None = None
+    error: str | None = None
+
+
+class SecondLocationStatus(BaseModel):
+    path: str
+    # This computer's subfolder in it.
+    folder: str | None = None
+    available: bool = False
+    error: str | None = None
+    synced_at: str | None = None
+
+
+class SnapshotListResult(BaseModel):
+    status: str
+    directory: str | None = None
+    # Local ones first, then the second location's; each newest first.
+    snapshots: list[SnapshotInfo] = []
+    second_location: SecondLocationStatus | None = None
+    # The last scheduled snapshot that failed, and when.
+    last_error: str | None = None
+    last_error_at: str | None = None
+    error: str | None = None
+
+
+class SnapshotCreateResult(BaseModel):
+    status: str
+    snapshot: SnapshotInfo | None = None
+    error: str | None = None
+
+
+class SnapshotRef(BaseModel):
+    # Left out (restore only): the newest snapshot that passed its check.
+    name: str | None = None
+    location: str = "local"
+    host: str | None = None
+
+
+class SnapshotRestoreResult(BaseModel):
+    status: str
+    restored: SnapshotInfo | None = None
+    # The snapshot the replaced database was kept as.
+    kept: SnapshotInfo | None = None
+    error: str | None = None
+
+
+class SnapshotRecording(BaseModel):
+    """One recording's review saved in a snapshot."""
+
+    file_id: int
+    path: str
+    channel: str | None = None
+    saved_at: str | None = None
+    source_report: str | None = None
+    beats: int = 0
+    reviewed: int = 0
+    decided: int = 0
+    bad_data_marks: int = 0
+    arrhythmia_ranges: int = 0
+    on_disk: bool = False
+    # On disk, but saved again (other size or time) since the snapshot.
+    changed_on_disk: bool = False
+
+
+class SnapshotRecordingsResult(BaseModel):
+    status: str
+    snapshot: SnapshotInfo | None = None
+    recordings: list[SnapshotRecording] = []
+    error: str | None = None
+
+
+class SnapshotRecoverRequest(SnapshotRef):
+    file_id: int
+
+
+class SnapshotRecoverResult(BaseModel):
+    status: str
+    path: str | None = None
+    version: ReviewVersionInfo | None = None
+    error: str | None = None
+
+
+class DatabaseIntegrityResult(BaseModel):
+    status: str
+    # checking | ok | failed
+    integrity: str = "checking"
+    detail: str | None = None
+    checked_at: str | None = None
+    # Failed: the snapshot restoring would use.
+    newest_good: SnapshotInfo | None = None
     error: str | None = None
 
 
@@ -796,13 +1106,9 @@ class ReportApplyRequest(BaseModel):
     # The report the technician previewed: refused if another one has been
     # attached since.
     report_path: str
-    # The channel the report's beats are saved against.
+    # The channel the report's beats are saved against. (The review it
+    # replaces is always kept in version history first.)
     channel: str
-    # 'keep': copy the current saved review aside first, restorable for
-    # `backup_days` days (1 to 90; the app offers 7, 14 or 30); 'none':
-    # replace it outright.
-    backup: Literal["keep", "none"] = "keep"
-    backup_days: int = 7
 
 
 class ReportApplyResult(BaseModel):
@@ -816,7 +1122,8 @@ class ReportApplyResult(BaseModel):
     skipped_outside: int = 0
     mean_hr: float | None = None
     duration: float | None = None
-    backup: ReviewBackupInfo | None = None
+    # The version kept of the review the report replaced, if it had any.
+    version: ReviewVersionInfo | None = None
 
 
 class ReportBeatResult(BaseModel):

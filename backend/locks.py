@@ -18,6 +18,7 @@ Rules that keep this deadlock-free:
 """
 
 import threading
+from contextlib import contextmanager
 
 _registry: dict[str, threading.RLock] = {}
 _registry_lock = threading.Lock()
@@ -52,3 +53,27 @@ def path_lock(path: str) -> threading.RLock:
         if lock is None:
             lock = _registry[path] = threading.RLock()
         return lock
+
+
+@contextmanager
+def all_path_locks():
+    """Hold every recording's lock, for swapping the whole database (restoring
+    a snapshot): no edit, review action or detection result is mid-way while
+    it happens.
+
+    The one place more than one path lock is held. Safe all the same: they are
+    taken in one fixed order, and every other thread holds at most one and
+    never waits for a second, so no thread can be waiting on this one while
+    holding a lock it needs. Recordings that get their first lock meanwhile
+    were never edited, so nothing of theirs is in flight."""
+    with _registry_lock:
+        locks = [lock for _, lock in sorted(_registry.items())]
+    acquired = []
+    try:
+        for lock in locks:
+            lock.acquire()
+            acquired.append(lock)
+        yield
+    finally:
+        for lock in reversed(acquired):
+            lock.release()

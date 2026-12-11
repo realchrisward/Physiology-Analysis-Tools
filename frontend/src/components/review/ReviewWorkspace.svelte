@@ -4,7 +4,10 @@
   import { detectArrhythmias, type ArrhythmiaMethod } from '../../lib/api/arrhythmia'
   import { formatDate, formatDuration, formatEditTime, formatHeartRate } from '../../lib/format'
   import { REASSIGNABLE_CATEGORIES, type DisplayCategory, type ReviewStatus } from '../../lib/categories'
-  import { shouldIgnoreShortcut } from '../../lib/shortcuts'
+  import { shouldIgnoreShortcut, undoShortcut } from '../../lib/shortcuts'
+  import { getUndoState, redoAction, undoAction } from '../../lib/api/actions'
+  import { actionName, describeAction } from '../../lib/actionText'
+  import { onReviewChanged } from '../../lib/reviewChanges'
   import { putSettings } from '../../lib/api/settings'
   import { getBeatsOfInterest } from '../../lib/api/windowing'
   import {
@@ -17,11 +20,11 @@
     getFileStateSummary,
     persistBeats,
     putChannel,
-    restoreReviewBackup,
     updateArrhythmiaRange,
     updateBeatCategory,
     type ArrhythmiaRangeFields,
   } from '../../lib/api/persistence'
+  import { listVersions, restoreVersion } from '../../lib/api/versions'
   import { rangeCategoryText, rangesAt, sortRanges } from '../../lib/arrhythmiaRanges'
   import { formatTime, resolveTimeStyle, type TimeStyle } from '../../lib/timeFormat'
   import EcgGraph, { type BeatCounts, type FlaggedBeat } from '../graph/EcgGraph.svelte'
@@ -33,9 +36,9 @@
   import ArrhythmiaRangePanel from './ArrhythmiaRangePanel.svelte'
   import ReportBeatInfo from './ReportBeatInfo.svelte'
   import ReportControl from './ReportControl.svelte'
-  import ReviewBackupControl from './ReviewBackupControl.svelte'
+  import VersionHistory from './VersionHistory.svelte'
   import ConfirmDialog from '../shared/ConfirmDialog.svelte'
-  import ReportUseDialog, { type BackupMode } from './ReportUseDialog.svelte'
+  import ReportUseDialog from './ReportUseDialog.svelte'
   import { reloadReview } from '../../lib/stores/reviewReload.svelte'
   import { reviewPrefs } from '../../lib/stores/reviewPrefs.svelte'
   import { graphView, setShowFiltered } from '../../lib/stores/graphView.svelte'
@@ -100,7 +103,9 @@
     FileStateSummaryResult,
     PreviousVersionInfo,
     ReportFilter,
-    ReviewBackupInfo,
+    ReviewAction,
+    ReviewVersionInfo,
+    UndoResult,
     WindowBeat,
   } from '../../lib/api/types'
 
@@ -644,11 +649,13 @@
 
   // Resolves to a message for the dialog, or null once the review is replaced
   // (the workspace then reloads from the saved review).
-  async function handleReportReplace(channel: string, backup: BackupMode, backupDays: number = 7): Promise<string | null> {
+  // `exportCopy`: save the review now as an .xlsx file first (it is kept in
+  // version history either way).
+  async function handleReportReplace(channel: string, exportCopy: boolean): Promise<string | null> {
     if (hasPendingUncertain() && !(await guardBeatChange())) {
       return 'Nothing was replaced: choose Arrhythmia or Not arrhythmia for the open beat first.'
     }
-    if (backup === 'export') {
+    if (exportCopy) {
       const stem = fileNameOf(path).replace(/\.[^./\\]+$/, '')
       let outputPath: string | null | undefined
       try {
@@ -659,7 +666,7 @@
       if (!outputPath) {
         return window.api
           ? 'Export cancelled, so nothing was replaced.'
-          : 'Exporting needs the desktop app. Choose another option.'
+          : 'Exporting needs the desktop app. Untick the copy to go on.'
       }
       const exported = await generateReport(path, outputPath)
       if (exported.status !== 'ok' || exported.error) {
@@ -667,7 +674,7 @@
       }
     }
 
-    const result = await replaceWithReport(path, channel, backup === 'keep' ? 'keep' : 'none', backupDays)
+    const result = await replaceWithReport(path, channel)
     if (result.status !== 'ok' || result.error) return result.error ?? 'Could not replace the review.'
 
     // The sidebar row shows the beats the recording has now.
@@ -688,54 +695,61 @@
     return null
   }
 
-  // ---- Restoring a backup --------------------------------------------------
-  // A swap: the backend keeps the review it replaces as a backup in turn, for
-  // `days`. Resolves to whether it was restored (the screen then reloads).
-  let restoringBackup: boolean = $state(false)
+  // ---- Restoring a version ------------------------------------------------
+  // The backend saves the review it replaces as a version first, and the
+  // restored one stays in the history. Resolves to whether it was restored
+  // (the screen then reloads).
+  let restoringVersion: boolean = $state(false)
   let restoreError: string | null = $state(null)
 
-  async function handleRestoreBackup(days: number, backupId?: number): Promise<boolean> {
-    if (restoringBackup) return false
-    const backup =
-      (backupId !== undefined ? reviewSource.backups.find((item) => item.id === backupId) : undefined) ??
-      reviewSource.backup
+  async function handleRestoreVersion(versionId: number): Promise<boolean> {
+    if (restoringVersion) return false
+    const version = reviewSource.versions.find((item) => item.id === versionId) ?? null
     // It drops the open beat along with the rest of the current review.
     if (hasPendingUncertain() && !(await guardBeatChange())) return false
-    restoringBackup = true
+    restoringVersion = true
     restoreError = null
     try {
-      const result = await restoreReviewBackup(path, days, backupId)
+      const result = await restoreVersion(path, versionId)
       if (result.status !== 'ok' || result.error) {
-        if (!destroyed) restoreError = result.error ?? 'Could not restore the backup.'
+        if (!destroyed) restoreError = result.error ?? 'Could not restore the version.'
         return false
       }
-      if (backup) setRestoreNotice(path, { restored: backup, kept: result.kept ?? null })
+      const restored = result.restored ?? version
+      if (restored) setRestoreNotice(path, { restored, kept: result.kept ?? null })
       clearArrhythmiaRuns(path)
       clearPendingUncertain(path)
       reloadReview(path)
       return true
     } finally {
-      if (!destroyed) restoringBackup = false
+      if (!destroyed) restoringVersion = false
     }
   }
 
-  // Where the saved review came from and the newest backup kept of an earlier
-  // one, as read when the recording opened (a replace or a restore reloads
-  // the screen, so this is always current). Drives the top bar's button.
+  // Where the saved review came from and its version history, as read when
+  // the recording opened (a replace or a restore reloads the screen) and
+  // whenever the history changes here. Drives the panel's Version history.
   let reviewSource: {
     sourceReport: string | null
     sourceReportAt: string | null
-    // The newest backup, and every one kept (newest first).
-    backup: ReviewBackupInfo | null
-    backups: ReviewBackupInfo[]
-  } = $state({ sourceReport: null, sourceReportAt: null, backup: null, backups: [] })
+    // Newest first.
+    versions: ReviewVersionInfo[]
+  } = $state({ sourceReport: null, sourceReportAt: null, versions: [] })
 
-  // A backup the backend just made (a save that could not carry everything
-  // over, Start fresh): the top bar's button offers it straight away.
-  function rememberBackup(info: ReviewBackupInfo | null | undefined) {
+  // A version the backend just made (a save that could not carry everything
+  // over, a channel switch, Start fresh): listed straight away.
+  function rememberVersion(info: ReviewVersionInfo | null | undefined) {
     if (!info) return
-    const rest = reviewSource.backups.filter((item) => item.id !== info.id)
-    reviewSource = { ...reviewSource, backup: info, backups: [info, ...rest] }
+    const rest = reviewSource.versions
+      .filter((item) => item.id !== info.id)
+      .map((item) => (item.newest ? { ...item, newest: false } : item))
+    reviewSource = { ...reviewSource, versions: [{ ...info, newest: true }, ...rest] }
+  }
+
+  async function refreshVersions() {
+    const result = await listVersions(path)
+    if (destroyed || result.status !== 'ok' || !result.versions) return
+    reviewSource = { ...reviewSource, versions: result.versions }
   }
 
   // Beats detected here replace a review taken from a report: it is this
@@ -752,11 +766,11 @@
     previousChannel: string | null
     carried: number
     dropped: number
-    // The backup just made of the review before, if one was.
-    backup: ReviewBackupInfo | null
-    // After a channel switch: a backup of an earlier review of the channel
+    // The version just kept of the review before, if one was.
+    version: ReviewVersionInfo | null
+    // After a channel switch: a version of an earlier review of the channel
     // switched to, which the notice offers to bring back.
-    earlier: ReviewBackupInfo | null
+    earlier: ReviewVersionInfo | null
   } | null = $state(null)
 
   // The file was saved again on disk since its review was saved: that review
@@ -788,7 +802,7 @@
   // ---- Asking before saved review work is replaced -------------------------
   // Switching channel, running beat detection again and Start fresh replace
   // the saved beats. Each asks first when there is review work at stake, says
-  // what happens to it, and the backend keeps a backup of anything it can't
+  // what happens to it, and the backend keeps a version of anything it can't
   // carry over (reported afterwards in `saveNotice`).
   let pendingConfirm: {
     kind: 'channel' | 'redetect' | 'fresh'
@@ -845,7 +859,7 @@
   // svelte-ignore state_referenced_locally
   let replaceNotice = $state(getReplaceNotice(path))
   untrack(() => dismissReplaceNotice(path))
-  // Likewise right after a backup was restored.
+  // Likewise right after a version was restored.
   // svelte-ignore state_referenced_locally
   let restoreNotice = $state(getRestoreNotice(path))
   untrack(() => dismissRestoreNotice(path))
@@ -1132,9 +1146,9 @@
         persistError = result.error ?? 'Could not discard the saved review'
         return
       }
-      rememberBackup(result.backup)
-      saveNotice = result.backup
-        ? { kind: 'fresh', previousChannel: null, carried: 0, dropped: 0, backup: result.backup, earlier: null }
+      rememberVersion(result.version)
+      saveNotice = result.version
+        ? { kind: 'fresh', previousChannel: null, carried: 0, dropped: 0, version: result.version, earlier: null }
         : null
       forgetReportSource()
       selectedBeat = null
@@ -1228,6 +1242,10 @@
   onMount(async () => {
     try {
       const result = await getFileState(path)
+      if (result.status === 'ok') {
+        undoState = { undo: result.undo ?? null, redo: result.redo ?? null }
+        undoStale = false
+      }
       if (result.found && result.channel) {
         selectedChannel = result.channel
         activeChannel = result.channel
@@ -1245,8 +1263,7 @@
         reviewSource = {
           sourceReport: result.source_report ?? null,
           sourceReportAt: result.source_report_at ?? null,
-          backup: result.backup ?? null,
-          backups: result.backups ?? (result.backup ? [result.backup] : []),
+          versions: result.versions ?? [],
         }
         // A review taken from a report carries the report's arrhythmia flags:
         // the automatic heuristic run must not overwrite them with ours.
@@ -1258,14 +1275,13 @@
           fileRow.meanHr = beats.reduce((sum, beat) => sum + beat.hr, 0) / beats.length
         }
       } else if (result.status === 'ok') {
-        // Nothing saved for the file as it is now. A backup may still be
+        // Nothing saved for the file as it is now. Versions may still be
         // kept (Start fresh), and a review of an earlier version of the file
         // is offered rather than lost from sight.
         reviewSource = {
           sourceReport: null,
           sourceReportAt: null,
-          backup: result.backup ?? null,
-          backups: result.backups ?? (result.backup ? [result.backup] : []),
+          versions: result.versions ?? [],
         }
         previousVersion = result.previous_version ?? null
         if (result.found) {
@@ -1328,19 +1344,21 @@
 
     if (result.status === 'ok' && !result.error) {
       lastPersistedChannel = channel
-      rememberBackup(result.backup)
+      rememberVersion(result.version)
       if (result.previous_channel) {
         // Switching back to a channel reviewed before: its review is in a
-        // backup, offered here rather than left to be found.
+        // version, offered here rather than left to be found.
         const earlier =
-          reviewSource.backups.find((item) => item.channel === channel && item.id !== result.backup?.id) ?? null
-        if (result.backup || earlier) {
+          reviewSource.versions.find(
+            (item) => item.channel === channel && item.id !== result.version?.id && item.decided + item.bad_data_marks > 0,
+          ) ?? null
+        if (result.version || earlier) {
           saveNotice = {
             kind: 'channel',
             previousChannel: result.previous_channel,
             carried: 0,
             dropped: result.review_dropped ?? 0,
-            backup: result.backup ?? null,
+            version: result.version ?? null,
             earlier,
           }
         }
@@ -1350,7 +1368,7 @@
           previousChannel: null,
           carried: result.review_carried ?? 0,
           dropped: result.review_dropped ?? 0,
-          backup: result.backup ?? null,
+          version: result.version ?? null,
           earlier: null,
         }
       }
@@ -1735,7 +1753,7 @@
       return
     }
     // Each channel has its own review: one with reviewed beats on another
-    // channel than this is replaced (kept as a backup), so ask first. The
+    // channel than this is replaced (kept in version history), so ask first. The
     // select shows the channel on screen until the answer.
     const saved = await savedReview()
     if (destroyed) return
@@ -1947,11 +1965,179 @@
     graph?.goToNextBeatOfInterest()
   }
 
+  // ---- Undo / Redo (the action log, see lib/api/actions.ts) -------------------
+  // Every review action is logged by the backend; Undo takes the latest back
+  // (the automatic "looked at" mark is passed over), Redo brings it again. An
+  // action that replaced the whole review (a report, a restore, Start fresh,
+  // detection that dropped reviewed beats) is undone by restoring the version
+  // kept before it, which is asked first.
+  let undoState: { undo: ReviewAction | null; redo: ReviewAction | null } = $state({ undo: null, redo: null })
+  let undoBusy: boolean = $state(false)
+  let undoNotice: { text: string; error: boolean } | null = $state(null)
+  let undoNoticeTimer: ReturnType<typeof setTimeout> | undefined
+  let bulkUndo: { action: ReviewAction; version: ReviewVersionInfo } | null = $state(null)
+  // Bumped when an undo or redo changed the selected beat or period: their
+  // panels start again from what is saved now.
+  let undoEpoch: number = $state(0)
+  // Read with the saved review when the recording opens, and from every undo
+  // or redo. Any other saved change makes it out of date (`undoStale`) until
+  // it is read again, which happens when the buttons are pointed at or
+  // focused: no request after every review action.
+  let undoStale: boolean = $state(false)
+  let reviewChanges = 0
+  let undoStateRequest = 0
+
+  $effect(() => {
+    const current = path
+    return onReviewChanged((paths) => {
+      if (!paths.includes(current)) return
+      reviewChanges += 1
+      undoStale = true
+    })
+  })
+
+  async function refreshUndoState() {
+    const request = ++undoStateRequest
+    const changes = reviewChanges
+    const result = await getUndoState(path)
+    if (destroyed || request !== undoStateRequest || result.status !== 'ok') return
+    undoState = { undo: result.undo ?? null, redo: result.redo ?? null }
+    // A change saved meanwhile may not be in what was read.
+    if (changes === reviewChanges) undoStale = false
+  }
+
+  function refreshUndoIfStale() {
+    if (undoStale) void refreshUndoState()
+  }
+
+  function showUndoNotice(text: string, error = false) {
+    undoNotice = { text, error }
+    if (undoNoticeTimer !== undefined) clearTimeout(undoNoticeTimer)
+    undoNoticeTimer = setTimeout(() => {
+      undoNoticeTimer = undefined
+      if (!destroyed) undoNotice = null
+    }, error ? 10000 : 5000)
+  }
+
+  function beatTime(ts: number): string {
+    return formatTime(ts, timeStyle)
+  }
+
+  // A change was saved since the state was read: it can most likely be undone.
+  let canUndo = $derived(!!undoState.undo || undoStale)
+  let canRedo = $derived(!!undoState.redo)
+
+  function undoTitle(redo: boolean): string {
+    const keys = redo ? 'Ctrl+Shift+Z' : 'Ctrl+Z'
+    if (undoStale) return `${redo ? 'Redo' : 'Undo'} (${keys})`
+    const entry = redo ? undoState.redo : undoState.undo
+    if (!entry) return `Nothing to ${redo ? 'redo' : 'undo'} (${keys})`
+    return `${redo ? 'Redo' : 'Undo'}: ${describeAction(entry, beatTime)} (${keys})`
+  }
+
+  async function performUndo(redo: boolean) {
+    if (undoBusy) return
+    if (!undoStale && !(redo ? undoState.redo : undoState.undo)) {
+      showUndoNotice(`Nothing to ${redo ? 'redo' : 'undo'}`)
+      return
+    }
+    // The open beat's pending Unsure mark is not saved yet: settle it first.
+    if (hasPendingUncertain() && !(await guardBeatChange())) return
+    undoBusy = true
+    try {
+      const result = await (redo ? redoAction(path) : undoAction(path))
+      if (destroyed) return
+      if (result.status === 'needs_restore' && result.action && result.version) {
+        bulkUndo = { action: result.action, version: result.version }
+        return
+      }
+      if (result.status !== 'ok' || result.error) {
+        showUndoNotice(result.error ?? `Could not ${redo ? 'redo' : 'undo'}.`, true)
+        void refreshUndoState()
+        return
+      }
+      undoState = { undo: result.undo ?? null, redo: result.redo ?? null }
+      undoStale = false
+      applyUndoResult(result)
+      if (result.action) showUndoNotice(`${redo ? 'Redone' : 'Undone'}: ${describeAction(result.action, beatTime)}`)
+    } finally {
+      if (!destroyed) undoBusy = false
+    }
+  }
+
+  // The screen follows what an undo or redo changed: the beats on the graph
+  // and in the navigation, the selected beat's panel, the bad-data marks and
+  // the periods of arrhythmia.
+  function applyUndoResult(result: UndoResult) {
+    const beats = result.beats ?? []
+    const removed = result.removed_beats ?? []
+    if (beats.length > 0 || removed.length > 0) {
+      refreshGraphBeats()
+      void refreshBeatsOfInterest()
+    }
+    if (selectedBeat) {
+      const ts = selectedBeat.ts
+      const now = beats.find((beat) => beat.ts === ts)
+      if (removed.includes(ts)) {
+        clearPendingUncertain(path)
+        selectedBeat = null
+      } else if (now) {
+        selectedBeat = { ...selectedBeat, ...now }
+        // Back to unreviewed by Undo: looking at it a while longer must not
+        // mark it looked-at again.
+        if (!now.review_state || now.review_state === 'unreviewed') keepUnreviewedTs = ts
+        undoEpoch += 1
+      }
+    }
+    if (result.bad_data_marks) {
+      initialBadDataMarks = result.bad_data_marks
+      graph?.setBadDataMarks(result.bad_data_marks)
+    }
+    if (result.arrhythmia_ranges) {
+      arrhythmiaRanges = sortRanges(result.arrhythmia_ranges)
+      if (selectedRangeId !== null) {
+        if (arrhythmiaRanges.some((range) => range.id === selectedRangeId)) undoEpoch += 1
+        else closeRangeEditor()
+      }
+    }
+  }
+
+  // Undo of an action that replaced the whole review, agreed to: the version
+  // kept before it is restored (the review now is kept too) and the screen
+  // reloads. Undo then goes on to the actions before it.
+  async function confirmBulkUndo() {
+    const pending = bulkUndo
+    bulkUndo = null
+    if (!pending || undoBusy) return
+    undoBusy = true
+    try {
+      const result = await undoAction(path, true)
+      if (destroyed) return
+      if (result.status !== 'ok' || result.error) {
+        showUndoNotice(result.error ?? 'Could not undo.', true)
+        void refreshUndoState()
+        return
+      }
+      if (result.version) setRestoreNotice(path, { restored: result.version, kept: null })
+      clearArrhythmiaRuns(path)
+      clearPendingUncertain(path)
+      reloadReview(path)
+    } finally {
+      if (!destroyed) undoBusy = false
+    }
+  }
+
   // ---- Keyboard shortcuts sheet ---------------------------------------------
   let shortcutsOpen: boolean = $state(false)
 
   onMount(() => {
     function handleKeydown(event: KeyboardEvent) {
+      const step = undoShortcut(event)
+      if (step) {
+        event.preventDefault()
+        void performUndo(step === 'redo')
+        return
+      }
       if (event.key !== '?' || shouldIgnoreShortcut(event)) return
       event.preventDefault()
       shortcutsOpen = true
@@ -1961,6 +2147,7 @@
       document.removeEventListener('keydown', handleKeydown)
       if (flashTimer !== null) clearTimeout(flashTimer)
       flashTimer = null
+      if (undoNoticeTimer !== undefined) clearTimeout(undoNoticeTimer)
     }
   })
 
@@ -2131,7 +2318,7 @@
         class:status-seg-ok={savedStatus.tone === 'ok'}
         class:status-seg-warn={savedStatus.tone === 'warn'}
         data-testid="status-saved"
-        title="The review saved for this recording, its backups and Start fresh"
+        title="The review saved for this recording, its version history and Start fresh"
         onclick={() => openDataSection('saved')}
       >
         {#if savedStatus.tone === 'ok'}<Icon name="check-circle" size={13} />{/if}
@@ -2139,6 +2326,46 @@
       </button>
     </div>
     <div class="status-actions">
+      {#if undoNotice}
+        <span
+          class="report-status undo-notice"
+          class:text-danger={undoNotice.error}
+          class:text-muted={!undoNotice.error}
+          role="status"
+          data-testid="undo-notice"
+          title={undoNotice.text}>{undoNotice.text}</span
+        >
+      {/if}
+      <div
+        class="undo-group"
+        role="group"
+        aria-label="Undo and redo"
+        onpointerenter={refreshUndoIfStale}
+        onfocusin={refreshUndoIfStale}
+      >
+        <button
+          type="button"
+          class="icon-btn"
+          data-testid="undo-button"
+          title={undoTitle(false)}
+          aria-label="Undo"
+          disabled={!canUndo || undoBusy}
+          onclick={() => void performUndo(false)}
+        >
+          <Icon name="undo" size={18} />
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          data-testid="redo-button"
+          title={undoTitle(true)}
+          aria-label="Redo"
+          disabled={!canRedo || undoBusy}
+          onclick={() => void performUndo(true)}
+        >
+          <Icon name="redo" size={18} />
+        </button>
+      </div>
       {#if report.status === 'generating'}
         <span class="report-status text-muted" data-testid="report-generating">
           <span class="spinner spinner-sm" aria-hidden="true"></span> Generating report…
@@ -2351,26 +2578,23 @@
       <span>
         {#if saveNotice.kind === 'channel'}
           You're now reviewing <strong>{channelLabel(fileRow, activeChannel)}</strong>, which has its own review.
-          {#if saveNotice.backup}
+          {#if saveNotice.version}
             Your review on <strong>{channelLabel(fileRow, saveNotice.previousChannel ?? '')}</strong>
-            ({saveNotice.dropped.toLocaleString()} reviewed {saveNotice.dropped === 1 ? 'beat' : 'beats'}) is kept as a
-            backup until <strong>{formatDate(saveNotice.backup.expires_at)}</strong>: switch back and use
-            <em>Restore backup</em> in the Graph &amp; data panel to continue it.
+            ({saveNotice.dropped.toLocaleString()} reviewed {saveNotice.dropped === 1 ? 'beat' : 'beats'}) is kept in
+            <em>Version history</em> (Graph &amp; data panel): switch back and restore it to continue it.
           {/if}
           {#if saveNotice.earlier}
-            You have a backup of your earlier review of this channel from
+            Your earlier review of this channel from
             <strong>{formatEditTime(saveNotice.earlier.created_at)}</strong>
-            ({saveNotice.earlier.decided.toLocaleString()} with a decision).
+            ({saveNotice.earlier.decided.toLocaleString()} with a decision) is in Version history.
           {/if}
         {:else if saveNotice.kind === 'dropped'}
           Beats were detected again. {saveNotice.carried.toLocaleString()} reviewed
           {saveNotice.carried === 1 ? 'beat kept its' : 'beats kept their'} review, but
           {saveNotice.dropped.toLocaleString()} {saveNotice.dropped === 1 ? 'was' : 'were'} not found among the new
-          beats. Your review from before is kept as a backup{#if saveNotice.backup}&nbsp;until
-            <strong>{formatDate(saveNotice.backup.expires_at)}</strong>{/if} (<em>Restore backup</em> in the Graph &amp; data panel).
+          beats. Your review from before is kept in <em>Version history</em> (Graph &amp; data panel).
         {:else}
-          Started fresh. Your earlier review is kept as a backup{#if saveNotice.backup}&nbsp;until
-            <strong>{formatDate(saveNotice.backup.expires_at)}</strong>{/if}: <em>Restore backup</em> in the Graph &amp; data panel
+          Started fresh. Your earlier review is kept in <em>Version history</em> (Graph &amp; data panel), which
           brings it back.
         {/if}
       </span>
@@ -2379,12 +2603,12 @@
         <button
           type="button"
           class="btn btn-sm btn-primary"
-          data-testid="restore-channel-backup-button"
-          title="Bring back your earlier review of this channel (the new one is kept as a backup in its place)"
-          disabled={restoringBackup}
-          onclick={() => void handleRestoreBackup(earlier.days, earlier.id)}
+          data-testid="restore-channel-version-button"
+          title="Bring back your earlier review of this channel (the new one is kept in version history)"
+          disabled={restoringVersion}
+          onclick={() => void handleRestoreVersion(earlier.id)}
         >
-          {restoringBackup ? 'Restoring…' : `Restore my review of ${channelLabel(fileRow, activeChannel)}`}
+          {restoringVersion ? 'Restoring…' : `Restore my review of ${channelLabel(fileRow, activeChannel)}`}
         </button>
       {/if}
       <button
@@ -2413,11 +2637,11 @@
           <p>
             Each channel has its own review. Your review on <strong>{channelLabel(fileRow, saved.channel ?? '')}</strong>
             ({saved.reviewed.toLocaleString()} reviewed beats, {saved.decided.toLocaleString()} with a decision) will be
-            kept as a backup for 7 days.
+            kept in version history.
           </p>
           <p>
-            To go on with it later, switch back and use <em>Restore backup</em> in the Graph &amp; data panel. Bad-data marks stay with
-            the recording.
+            To go on with it later, switch back and restore it from <em>Version history</em> in the Graph &amp; data
+            panel. Bad-data marks stay with the recording.
           </p>
         {/snippet}
       </ConfirmDialog>
@@ -2438,7 +2662,7 @@
             the new detection (a beat may move by up to 10 ms); Arrhythmia beats keep their categories.
           </p>
           <p>
-            If a reviewed beat is not found again, your review from before is kept as a backup and you'll be told.
+            If a reviewed beat is not found again, your review from before is kept in version history and you'll be told.
             Beats you added or deleted by hand and bad-data marks are kept.
           </p>
           {#if reviewSource.sourceReport}
@@ -2465,10 +2689,29 @@
             {saved.bad_data_marks === 1 ? 'range' : 'ranges'}{#if saved.arrhythmia_ranges},
               {plural(saved.arrhythmia_ranges, 'arrhythmia period')}{/if}) and detects beats again from scratch.
           </p>
-          <p>A backup is kept for 7 days: <em>Restore backup</em> in the Graph &amp; data panel brings it back.</p>
+          <p>It is kept in version history: <em>Version history</em> in the Graph &amp; data panel brings it back.</p>
         {/snippet}
       </ConfirmDialog>
     {/if}
+  {/if}
+
+  {#if bulkUndo}
+    {@const pending = bulkUndo}
+    <ConfirmDialog
+      title={`Undo “${actionName(pending.action)}”?`}
+      confirmLabel="Restore the review before it"
+      testid="confirm-bulk-undo"
+      onConfirm={() => void confirmBulkUndo()}
+      onCancel={() => (bulkUndo = null)}
+    >
+      {#snippet body()}
+        <p>
+          That replaced the whole review. Undoing it restores the review as it was just before, kept in version history
+          on {formatEditTime(pending.version.created_at)}.
+        </p>
+        <p>The review as it is now is kept in version history too.</p>
+      {/snippet}
+    </ConfirmDialog>
   {/if}
 
   {#if replaceNotice}
@@ -2484,23 +2727,21 @@
         {#if replaceNotice.skippedOutside > 0}
           {plural(replaceNotice.skippedOutside, 'report beat')} outside the recording were left out.
         {/if}
-        {#if replaceNotice.backup}
-          Your earlier review is kept as a backup until <strong>{formatDate(replaceNotice.backup.expires_at)}</strong>
-          ({plural(replaceNotice.backup.days, 'day')}); restore it any time with <em>Restore backup</em> in the Graph &amp; data panel.
-        {:else}
-          No backup of your earlier review was kept.
+        {#if replaceNotice.version}
+          Your earlier review is kept in <em>Version history</em> (Graph &amp; data panel); restore it any time.
         {/if}
       </span>
-      {#if replaceNotice.backup && reviewSource.backup}
+      {#if replaceNotice.version && reviewSource.versions.some((item) => item.id === replaceNotice?.version?.id)}
+        {@const kept = replaceNotice.version}
         <button
           type="button"
           class="btn btn-sm"
           data-testid="undo-replace-button"
-          title="Put your earlier review back now (the report's review is kept as a backup in its place)"
-          disabled={restoringBackup}
-          onclick={() => void handleRestoreBackup(replaceNotice?.backup?.days ?? 7)}
+          title="Put your earlier review back now (the report's review is kept in version history)"
+          disabled={restoringVersion}
+          onclick={() => void handleRestoreVersion(kept.id)}
         >
-          {restoringBackup ? 'Restoring…' : 'Undo: restore my earlier review'}
+          {restoringVersion ? 'Restoring…' : 'Undo: restore my earlier review'}
         </button>
       {/if}
       {#if restoreError}<span class="text-danger" data-testid="restore-error">{restoreError}</span>{/if}
@@ -2515,24 +2756,23 @@
       </button>
     </div>
   {:else if restoreNotice}
-    <!-- Right after a backup was restored: what came back, and where the
+    <!-- Right after a version was restored: what came back, and where the
          review it replaced went. -->
-    <div class="restore-banner" data-testid="backup-restored-banner" role="status">
+    <div class="restore-banner" data-testid="version-restored-banner" role="status">
       <Icon name="check-circle" size={14} />
       <span>
-        Backup restored: your review from <strong>{formatEditTime(restoreNotice.restored.created_at)}</strong> is back
+        Version restored: your review from <strong>{formatEditTime(restoreNotice.restored.created_at)}</strong> is back
         ({plural(restoreNotice.restored.beats, 'beat')}, {restoreNotice.restored.reviewed.toLocaleString()} reviewed,
         {plural(restoreNotice.restored.bad_data_marks, 'bad-data range')}{#if restoreNotice.restored.arrhythmia_ranges},
           {plural(restoreNotice.restored.arrhythmia_ranges, 'arrhythmia period')}{/if}).
         {#if restoreNotice.kept}
-          The review it replaced is now the backup, kept until
-          <strong>{formatDate(restoreNotice.kept.expires_at)}</strong> ({plural(restoreNotice.kept.days, 'day')}).
+          The review it replaced is kept in <em>Version history</em>.
         {/if}
       </span>
       <button
         type="button"
         class="btn btn-sm"
-        data-testid="dismiss-restored-backup-banner"
+        data-testid="dismiss-restored-version-banner"
         aria-label="Dismiss"
         onclick={() => (restoreNotice = null)}
       >
@@ -2606,8 +2846,9 @@
     {#snippet rangeEditor()}
       {#if selectedRange}
         {@const range = selectedRange}
-        {#key range.id}
+        {#key `${range.id}\n${undoEpoch}`}
           <ArrhythmiaRangePanel
+            {path}
             {range}
             beats={rangeBeats(range)}
             {timeStyle}
@@ -2664,7 +2905,7 @@
       {#if rangeEditing}
         {@render rangeEditor()}
       {:else if selectedBeat && !persistPending && !(persistError && lastPersistedChannel !== activeChannel)}
-        {#key selectedBeat.ts}
+        {#key `${selectedBeat.ts}\n${undoEpoch}`}
           {@render beatDetails(selectedBeat)}
         {/key}
       {:else}
@@ -2822,7 +3063,7 @@
           {:else if focusMode}
             <p class="text-muted" data-testid="beat-panel-in-focus">Beat details are shown on the graph in focus mode.</p>
           {:else}
-            {#key selectedBeat.ts}
+            {#key `${selectedBeat.ts}\n${undoEpoch}`}
               {@render beatDetails(selectedBeat)}
             {/key}
           {/if}
@@ -2943,16 +3184,17 @@
               >{#if reviewSource.sourceReportAt}&nbsp;on {formatDate(reviewSource.sourceReportAt)}{/if}.
             </p>
           {/if}
-          <ReviewBackupControl
+          <VersionHistory
             {path}
             inline
             sourceReport={reviewSource.sourceReport}
             sourceReportAt={reviewSource.sourceReportAt}
-            backups={reviewSource.backups}
-            restoring={restoringBackup}
+            versions={reviewSource.versions}
+            restoring={restoringVersion}
             error={restoreError}
             channelName={(channel) => channelLabel(fileRow, channel)}
-            onRestore={handleRestoreBackup}
+            onRestore={handleRestoreVersion}
+            onRefresh={refreshVersions}
           />
           {#if lastPersistedChannel !== null}
             <div class="panel-actions">
@@ -2960,8 +3202,8 @@
                 type="button"
                 class="btn btn-sm"
                 data-testid="start-fresh-button"
-                title="Discard the saved review for this file and detect again from scratch (a backup is kept)"
-                disabled={discarding || restoringBackup}
+                title="Discard the saved review for this file and detect again from scratch (it is kept in version history)"
+                disabled={discarding || restoringVersion}
                 onclick={() => void requestStartFresh()}
               >
                 {discarding ? 'Starting fresh…' : 'Start fresh'}
@@ -3460,6 +3702,17 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .undo-group {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .undo-group .icon-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 
   .channel-select-wrap {

@@ -1944,6 +1944,14 @@
     })
   })
 
+  /** The bad-data marks as saved now (after an undo or redo changed them). */
+  export function setBadDataMarks(marks: BadDataMark[]): void {
+    badDataMarks = marks
+    if (selectedMarkId !== null && !marks.some((m) => m.id === selectedMarkId)) selectedMarkId = null
+    if (hoveredMarkId !== null && !marks.some((m) => m.id === hoveredMarkId)) hoveredMarkId = null
+    chart?.redraw()
+  }
+
   /** How many beats lie in `start`..`stop`, when the beats loaded cover all of it (else null). */
   export function beatsIn(start: number, stop: number): number | null {
     return rangeBeatCount(start, stop)

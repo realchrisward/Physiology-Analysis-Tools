@@ -91,6 +91,137 @@ export interface SettingsResult {
 export interface DatabaseResetResult {
   status: string
   error: string | null
+  // The snapshot the deleted database was kept as.
+  snapshot?: SnapshotInfo | null
+}
+
+// A database snapshot (backend/snapshots.py): a dated copy of the whole
+// review database, kept outside it.
+export type SnapshotReason = 'daily' | 'upgrade' | 'reset' | 'before-restore' | 'cleanup' | 'manual'
+
+export interface SnapshotInfo {
+  // The file name; with `location` and `host`, what identifies it.
+  name: string
+  // local: the app's own snapshot folder; second: the second location.
+  location: 'local' | 'second'
+  host: string | null
+  created_at: string | null
+  reason: SnapshotReason | string
+  app_version: string | null
+  schema_version: number | null
+  recordings: number | null
+  beats: number | null
+  db_bytes: number | null
+  zip_bytes: number
+  // ok: checked when made; unchecked: kept as found (the database was damaged).
+  integrity: 'ok' | 'unchecked' | string
+  detail: string | null
+  restorable: boolean
+}
+
+export interface RecoverySettings {
+  daily_enabled: boolean
+  daily_keep: number
+  weekly_keep: number
+  event_days: number
+  second_location: string | null
+  // Version history: a checkpoint every this many minutes while a review
+  // changes; checkpoints kept all for `checkpoint_all_hours`, one a day for
+  // `checkpoint_daily_days`, one a week for `checkpoint_weekly_days`; other
+  // versions kept `version_event_days`; a storage budget in MB (0: none).
+  checkpoint_minutes: number
+  checkpoint_all_hours: number
+  checkpoint_daily_days: number
+  checkpoint_weekly_days: number
+  version_event_days: number
+  version_budget_mb: number
+}
+
+export interface RecoverySettingsResult {
+  status: string
+  settings?: RecoverySettings | null
+  error: string | null
+}
+
+export interface SecondLocationStatus {
+  path: string
+  folder: string | null
+  available: boolean
+  error: string | null
+  synced_at: string | null
+}
+
+export interface SnapshotListResult {
+  status: string
+  directory?: string | null
+  // Local ones first, then the second location's; each newest first.
+  snapshots?: SnapshotInfo[]
+  second_location?: SecondLocationStatus | null
+  // The last scheduled snapshot that failed, and when.
+  last_error?: string | null
+  last_error_at?: string | null
+  error: string | null
+}
+
+export interface SnapshotCreateResult {
+  status: string
+  snapshot?: SnapshotInfo | null
+  error: string | null
+}
+
+export interface SnapshotRef {
+  // Left out (restore only): the newest snapshot that passed its check.
+  name?: string | null
+  location?: 'local' | 'second'
+  host?: string | null
+}
+
+export interface SnapshotRestoreResult {
+  status: string
+  restored?: SnapshotInfo | null
+  kept?: SnapshotInfo | null
+  error: string | null
+}
+
+export interface SnapshotRecording {
+  file_id: number
+  path: string
+  channel: string | null
+  saved_at: string | null
+  source_report: string | null
+  beats: number
+  reviewed: number
+  decided: number
+  bad_data_marks: number
+  arrhythmia_ranges: number
+  on_disk: boolean
+  // On disk, but saved again since the snapshot.
+  changed_on_disk: boolean
+}
+
+export interface SnapshotRecordingsResult {
+  status: string
+  snapshot?: SnapshotInfo | null
+  recordings?: SnapshotRecording[]
+  error: string | null
+}
+
+export interface SnapshotRecoverResult {
+  status: string
+  path?: string | null
+  // The version of the recording it became.
+  version?: ReviewVersionInfo | null
+  error: string | null
+}
+
+export interface DatabaseIntegrityResult {
+  status: string
+  integrity?: 'checking' | 'ok' | 'failed'
+  detail?: string | null
+  checked_at?: string | null
+  // Failed: the snapshot restoring would use.
+  newest_good?: SnapshotInfo | null
+  error: string | null
 }
 
 export interface DatabaseInfoResult {
@@ -167,8 +298,8 @@ export interface BeatDeleteResult {
 
 export interface DiscardStateResult {
   status: string
-  // The backup made of the discarded review, if it had anything.
-  backup?: ReviewBackupInfo | null
+  // The version kept of the discarded review, if it had anything.
+  version?: ReviewVersionInfo | null
   error: string | null
 }
 
@@ -261,39 +392,199 @@ export interface ArrhythmiaRangeDeleteResult {
   error?: string | null
 }
 
-// A saved review copied aside before a report replaced it; restorable until
-// `expires_at` (ISO, UTC).
-// A copy of a review kept aside (before a report replaced it, or when an
-// earlier backup was restored over it), restorable until `expires_at`.
-export interface ReviewBackupInfo {
-  // Which backup (to restore one other than the newest).
+// Why a version was made. Events (kept before something replaced the
+// review): 'report' (a report replaced it), 'restore' (a version was restored
+// over it), 'redetect' (beats were detected again and some reviewed beats
+// were not found), 'channel' (another channel's review replaced it), 'fresh'
+// (Start fresh), 'earlier' (the review of an earlier version of the file was
+// continued instead), 'snapshot' (recovered from a database snapshot).
+// Checkpoints (saved automatically while it changed): 'checkpoint', 'leave'
+// (another recording was opened), 'quit' (the app was closed). Saved on
+// request: 'manual' (Save a version), 'rebuilt' (the review as it was at a
+// moment, rebuilt from the action log).
+export type ReviewVersionReason =
+  | 'report'
+  | 'restore'
+  | 'redetect'
+  | 'channel'
+  | 'fresh'
+  | 'earlier'
+  | 'snapshot'
+  | 'checkpoint'
+  | 'leave'
+  | 'quit'
+  | 'manual'
+  | 'rebuilt'
+
+// A saved version of a recording's whole review (its version history).
+export interface ReviewVersionInfo {
   id: number
   created_at: string
-  expires_at: string
-  // How many days it is kept for.
-  days: number
-  // The report that replaced the review this backup holds; null when it was
-  // made by restoring an earlier backup (`made_by_restore`).
+  kind: 'event' | 'checkpoint' | 'manual'
+  reason: ReviewVersionReason
+  // The report that replaced the review (reason 'report').
   replaced_by: string | null
-  made_by_restore: boolean
-  // Why it was made: 'report' (a report replaced the review), 'restore' (an
-  // earlier backup was restored over it), 'redetect' (beats were detected
-  // again and some reviewed beats were not found), 'channel' (another
-  // channel's review replaced it), 'fresh' (Start fresh) or 'earlier' (the
-  // review of an earlier version of the file was continued instead).
-  reason: 'report' | 'restore' | 'redetect' | 'channel' | 'fresh' | 'earlier'
-  // What the backed-up review holds.
+  // The user's name for it.
+  label: string | null
+  // Never removed by retention.
+  pinned: boolean
+  // What the review holds.
   beats: number
   reviewed: number
   // Arrhythmia or Not arrhythmia decisions.
   decided: number
+  uncertain: number
   bad_data_marks: number
-  arrhythmia_ranges?: number
+  arrhythmia_ranges: number
   channel: string | null
   // The report that review itself came from, if it did.
   source_report: string | null
-  // Older backups of the same recording kept besides this one.
-  older_backups: number
+  // Its stored size in bytes (shared with identical versions).
+  payload_bytes: number
+  // Until when it is kept (ISO, UTC); null: pinned, or a checkpoint, which
+  // is thinned by age instead.
+  keep_until: string | null
+  // The recording's newest version (always kept).
+  newest: boolean
+}
+
+// What restoring a version would change, against the review now.
+export interface VersionDiff {
+  beats_only_in_version: number
+  beats_only_now: number
+  decisions_differ: number
+  uncertain_differ: number
+  categories_differ: number
+  marks_only_in_version: number
+  marks_only_now: number
+  ranges_only_in_version: number
+  ranges_only_now: number
+  channel_differs: boolean
+  settings_differ: boolean
+  identical: boolean
+}
+
+export interface VersionListResult {
+  status: string
+  versions?: ReviewVersionInfo[]
+  error: string | null
+}
+
+// One entry of a recording's action log (Layer 3 of the recovery system).
+export type ReviewActionKind =
+  | 'confirm'
+  | 'reject'
+  | 'reassign'
+  | 'set_categories'
+  | 'set_uncertain'
+  | 'seen'
+  | 'clear_decision'
+  | 'unreview'
+  | 'remove_flag'
+  | 'add_beat'
+  | 'delete_beat'
+  | 'add_mark'
+  | 'move_mark'
+  | 'delete_mark'
+  | 'add_range'
+  | 'edit_range'
+  | 'delete_range'
+  | 'bulk'
+  | 'undo'
+  | 'redo'
+
+// A target's state as the log shows it: a beat's review, a mark's span or
+// a range's span and notes (null: it did not exist).
+export interface ReviewActionState {
+  review_state?: string
+  categories?: string[]
+  flags?: string[]
+  uncertain?: boolean
+  start?: number
+  stop?: number
+  note?: string | null
+}
+
+export interface ReviewAction {
+  id: number
+  at: string
+  user: string | null
+  action: ReviewActionKind
+  // beat:<ts> | mark:<id> | range:<id>; bulk: what replaced the review
+  // (report, restore, redetect, channel, fresh, earlier).
+  target: string | null
+  before: ReviewActionState | null
+  after: ReviewActionState | null
+  // bulk: the version kept of the review it replaced.
+  version_id: number | null
+  // undo / redo: the action undone or redone.
+  ref: number | null
+  undone: boolean
+}
+
+export interface UndoStateResult {
+  status: string
+  undo?: ReviewAction | null
+  redo?: ReviewAction | null
+  error: string | null
+}
+
+export interface ActionListResult {
+  status: string
+  actions?: ReviewAction[]
+  error: string | null
+}
+
+// 'ok': done; 'needs_restore': the action replaced the whole review, and is
+// undone by restoring `version`; 'error'.
+export interface UndoResult {
+  status: 'ok' | 'needs_restore' | 'error'
+  error: string | null
+  action?: ReviewAction | null
+  version?: ReviewVersionInfo | null
+  // The beats now at the times it changed; the times whose beat is gone.
+  beats?: PersistedBeat[]
+  removed_beats?: number[]
+  // When they changed: the marks and ranges now.
+  bad_data_marks?: BadDataMark[] | null
+  arrhythmia_ranges?: ArrhythmiaRange[] | null
+  undo?: ReviewAction | null
+  redo?: ReviewAction | null
+}
+
+export interface VersionResult {
+  status: string
+  // VersionCreateResult: null for a leave checkpoint that was not needed.
+  version?: ReviewVersionInfo | null
+  error: string | null
+}
+
+export interface VersionDiffResult {
+  status: string
+  diff?: VersionDiff | null
+  error: string | null
+}
+
+export interface VersionRestoreResult {
+  status: string
+  error: string | null
+  // The version restored (it stays in the history).
+  restored?: ReviewVersionInfo | null
+  // The version made of the review the restore replaced, if it had any.
+  kept?: ReviewVersionInfo | null
+}
+
+export interface VersionUsageResult {
+  status: string
+  bytes: number
+  versions: number
+  recordings: number
+  // The storage budget in bytes (0: none), and whether history is above it.
+  budget_bytes: number
+  over_budget: boolean
+  // Thinning to the budget: how many checkpoints went.
+  removed: number
+  error: string | null
 }
 
 export interface FileStateResult {
@@ -308,11 +599,13 @@ export interface FileStateResult {
   // The report the saved review was taken from, and when (ISO, UTC).
   source_report?: string | null
   source_report_at?: string | null
-  backup?: ReviewBackupInfo | null
-  // Every kept backup, newest first.
-  backups?: ReviewBackupInfo[]
+  // The recording's version history, newest first.
+  versions?: ReviewVersionInfo[]
   // Not found: a review of an earlier version of the file, if any.
   previous_version?: PreviousVersionInfo | null
+  // What Undo and Redo would do now.
+  undo?: ReviewAction | null
+  redo?: ReviewAction | null
   error: string | null
 }
 
@@ -329,7 +622,8 @@ export interface FileStateSummaryResult {
   decided: number
   source_report: string | null
   source_report_at: string | null
-  backup: ReviewBackupInfo | null
+  // How many versions of it are kept.
+  versions: number
   error: string | null
 }
 
@@ -365,13 +659,6 @@ export interface FileSummariesResult {
   error?: string | null
 }
 
-export interface RestoreBackupResult {
-  status: string
-  error: string | null
-  // The backup made of the review the restore replaced (restoring is a swap).
-  kept?: ReviewBackupInfo | null
-}
-
 export interface ChannelPersistResult {
   status: string
   channel: string | null
@@ -391,12 +678,12 @@ export interface PersistBeatsResult {
   status: string
   count: number
   // Reviewed beats that kept their review on the saved beats, and those that
-  // found no beat (backed up first: `backup`).
+  // found no beat (kept as a version first: `version`).
   review_carried?: number
   review_dropped?: number
-  // The saved review was another channel's (backed up, not carried).
+  // The saved review was another channel's (kept as a version, not carried).
   previous_channel?: string | null
-  backup?: ReviewBackupInfo | null
+  version?: ReviewVersionInfo | null
   error: string | null
 }
 
@@ -567,9 +854,6 @@ export interface ReportNavigationResult {
   agreement_counts?: Partial<Record<ReportAgreement, number>>
 }
 
-// What to do with the saved review before a report replaces it.
-export type ReportBackupChoice = 'keep' | 'none'
-
 export interface ReportApplyResult {
   status: 'ok' | 'error'
   error?: string | null
@@ -581,7 +865,8 @@ export interface ReportApplyResult {
   skipped_outside?: number
   mean_hr?: number | null
   duration?: number | null
-  backup?: ReviewBackupInfo | null
+  // The version kept of the review the report replaced, if it had anything.
+  version?: ReviewVersionInfo | null
 }
 
 export interface ReportBeatResult {

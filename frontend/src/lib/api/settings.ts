@@ -21,9 +21,10 @@ export function putSettings(payload: SettingsPayload): Promise<SettingsResult> {
   return apiPost('/settings', 'PUT', payload)
 }
 
-// Deletes the on-disk database file outright and recreates an empty one in
-// its place - every file's beats, review decisions, and bad-data marks are
-// gone for good. See the Settings dialog's Danger Zone confirmation.
+// Keeps the database as a `reset` snapshot, deletes the on-disk file and
+// recreates an empty one in its place - every file's beats, review decisions,
+// and bad-data marks are gone until that snapshot is restored. See the
+// Settings dialog's Danger Zone confirmation.
 export function deleteDatabase(): Promise<DatabaseResetResult> {
   return apiPost('/settings/database', 'DELETE')
 }

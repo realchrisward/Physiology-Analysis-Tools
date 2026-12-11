@@ -47,8 +47,7 @@ import {
 } from '../api/reports'
 import type {
   ReportApplyResult,
-  ReportBackupChoice,
-  ReviewBackupInfo,
+  ReviewVersionInfo,
   ReportLoadResult,
   ReportNavigationResult,
   ReportSummary,
@@ -192,18 +191,18 @@ export interface ReplaceNotice {
   badDataMarks: number
   arrhythmiaRanges: number
   skippedOutside: number
-  // The backup kept of the review it replaced, if one was.
-  backup: ReviewBackupInfo | null
+  // The version kept of the review it replaced, if it had anything.
+  version: ReviewVersionInfo | null
 }
 
 const replaceNotices: Record<string, ReplaceNotice> = $state({})
 
-/** What the last "restore backup" brought back and kept, for the banner that says so. */
+/** What the last version restore brought back and kept, for the banner that says so. */
 export interface RestoreNotice {
-  // The backup that is the review now.
-  restored: ReviewBackupInfo
-  // The backup made of the review it swapped out, if there was any.
-  kept: ReviewBackupInfo | null
+  // The version that is the review now.
+  restored: ReviewVersionInfo
+  // The version made of the review it replaced, if there was any.
+  kept: ReviewVersionInfo | null
 }
 
 const restoreNotices: Record<string, RestoreNotice> = $state({})
@@ -540,12 +539,7 @@ export async function cancelChoice(recordingPath: string): Promise<void> {
  * go, and a notice for the review screen is left behind. The caller reloads
  * the review screen.
  */
-export async function replaceWithReport(
-  recordingPath: string,
-  channel: string,
-  backup: ReportBackupChoice,
-  backupDays: number = 7,
-): Promise<ReportApplyResult> {
+export async function replaceWithReport(recordingPath: string, channel: string): Promise<ReportApplyResult> {
   const session = reportSessions[recordingPath]
   if (!session || (session.status !== 'choosing' && session.status !== 'ready') || !session.summary) {
     return { status: 'error', error: 'No report is loaded for this recording.' }
@@ -554,7 +548,7 @@ export async function replaceWithReport(
   const op = bump(opGen, recordingPath)
   const result = await enqueue(recordingPath, async () => {
     if (!isCurrent(recordingPath, op)) return null
-    return applyReport(recordingPath, summary.report_path, channel, backup, backupDays)
+    return applyReport(recordingPath, summary.report_path, channel)
   })
   if (result === null) return { status: 'error', error: 'Something else happened to this report first.' }
   if (result.status !== 'ok' || result.error) return result
@@ -573,7 +567,7 @@ export async function replaceWithReport(
     badDataMarks: result.bad_data_marks ?? 0,
     arrhythmiaRanges: result.arrhythmia_ranges ?? 0,
     skippedOutside: result.skipped_outside ?? 0,
-    backup: result.backup ?? null,
+    version: result.version ?? null,
   }
   return result
 }

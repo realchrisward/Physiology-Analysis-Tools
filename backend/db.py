@@ -1,5 +1,6 @@
 import bisect
 import itertools
+import logging
 import os
 import sqlite3
 import threading
@@ -28,6 +29,14 @@ CREATE TABLE IF NOT EXISTS files (
     -- this report"), and when. Cleared when beats are detected afresh.
     source_report TEXT,
     source_report_at TEXT,
+    -- Counts every change to the file's review (beats, bad-data marks,
+    -- arrhythmia ranges, manual edits): kept up by the triggers in
+    -- TRIGGERS_SQL. Version history compares it to tell a review changed.
+    review_revision INTEGER NOT NULL DEFAULT 0,
+    -- The review_revision version history last dealt with: the review as it
+    -- was then is in a version, or held nothing worth one. Below
+    -- review_revision: changed since (see versions.checkpoint).
+    versioned_revision INTEGER NOT NULL DEFAULT 0,
     UNIQUE(path, size, mtime)
 );
 
@@ -107,75 +116,115 @@ CREATE TABLE IF NOT EXISTS channel_labels (
     PRIMARY KEY (path, channel)
 );
 
--- A file's whole saved review, copied aside before a report replaced it, so
--- the replacement can be undone. Keyed like `files` (path, size, mtime), not
--- by files.id: restoring re-creates that row. Each backup expires.
-CREATE TABLE IF NOT EXISTS review_backups (
+-- Version history (backend/versions.py): saved copies of a recording's whole
+-- review, made before an action replaces it, automatically while it changes,
+-- and on request. Keyed like `files` (path, size, mtime), not by files.id: a
+-- version outlives the review it copied. The review itself is one compressed
+-- payload, stored once per distinct content (`content_hash`).
+CREATE TABLE IF NOT EXISTS review_versions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL,
     size INTEGER NOT NULL,
     mtime REAL NOT NULL,
     created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
+    -- event | checkpoint | manual
+    kind TEXT NOT NULL,
+    -- event: report | restore | redetect | channel | fresh | earlier |
+    -- snapshot; checkpoint: checkpoint | leave | quit; manual: manual
+    reason TEXT NOT NULL,
+    -- The report that replaced the review (reason report).
     replaced_by TEXT,
+    label TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    -- files.review_revision when it was taken (NULL: not known).
+    revision INTEGER,
+    content_hash TEXT NOT NULL REFERENCES review_version_payloads(hash),
+    beats INTEGER NOT NULL DEFAULT 0,
+    reviewed INTEGER NOT NULL DEFAULT 0,
+    decided INTEGER NOT NULL DEFAULT 0,
+    uncertain INTEGER NOT NULL DEFAULT 0,
+    bad_data_marks INTEGER NOT NULL DEFAULT 0,
+    arrhythmia_ranges INTEGER NOT NULL DEFAULT 0,
     channel TEXT,
-    beat_settings_json TEXT,
-    arrhythmia_settings_json TEXT,
     source_report TEXT,
-    source_report_at TEXT,
     file_updated_at TEXT
 );
 
-CREATE TABLE IF NOT EXISTS backup_beats (
-    backup_id INTEGER NOT NULL REFERENCES review_backups(id),
-    ts REAL NOT NULL,
-    rr REAL NOT NULL,
-    r_amplitude REAL NOT NULL,
-    hr REAL NOT NULL,
-    bradycardia_absolute INTEGER,
-    tachycardia_absolute INTEGER,
-    skipped_beat INTEGER,
-    prem_beat INTEGER,
-    abn_cluster INTEGER,
-    any_arrhythmia INTEGER,
-    other_arrhythmia INTEGER,
-    review_state TEXT NOT NULL,
-    reassigned_category TEXT,
-    manual_added_at TEXT,
-    uncertain INTEGER NOT NULL DEFAULT 0
+CREATE TABLE IF NOT EXISTS review_version_payloads (
+    hash TEXT PRIMARY KEY,
+    payload_format INTEGER NOT NULL,
+    payload BLOB NOT NULL,
+    payload_bytes INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS backup_bad_data_marks (
-    backup_id INTEGER NOT NULL REFERENCES review_backups(id),
-    start REAL NOT NULL,
-    stop REAL NOT NULL,
-    created_at TEXT,
-    updated_at TEXT
+-- The action log (backend/actions.py): every review action, with what it
+-- changed, for undo / redo, rebuilding a review at any moment, and the audit
+-- trail. Keyed by the recording like versions.
+CREATE TABLE IF NOT EXISTS review_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    -- ISO, UTC
+    at TEXT NOT NULL,
+    -- The OS user name, and the app's version.
+    user TEXT,
+    app_version TEXT,
+    -- confirm | reject | reassign | set_categories | set_uncertain | seen |
+    -- clear_decision | unreview | remove_flag | add_beat | delete_beat |
+    -- add_mark | move_mark | delete_mark | add_range | edit_range |
+    -- delete_range | bulk | undo | redo
+    action TEXT NOT NULL,
+    -- beat:<ts> | mark:<id> | range:<id> (bulk: its reason)
+    target TEXT,
+    -- JSON: the target's state before and after (what the audit shows).
+    before TEXT,
+    after TEXT,
+    -- JSON: every row it changed, before and after (what undo, redo and
+    -- rebuilding apply). NULL for bulk.
+    changes TEXT,
+    -- bulk: the version kept of the review it replaced (NULL: none).
+    version_id INTEGER,
+    -- undo / redo: the action undone or redone.
+    ref INTEGER,
+    -- 0: in effect; 1: undone (can be redone); 2: undone, then superseded by
+    -- a new action (can no longer be redone).
+    undone INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS backup_arrhythmia_ranges (
-    backup_id INTEGER NOT NULL REFERENCES review_backups(id),
-    start REAL NOT NULL,
-    stop REAL NOT NULL,
-    categories TEXT NOT NULL,
-    uncertain INTEGER NOT NULL DEFAULT 0,
-    note TEXT,
-    created_at TEXT,
-    updated_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS backup_manual_beat_edits (
-    backup_id INTEGER NOT NULL REFERENCES review_backups(id),
-    ts REAL NOT NULL,
-    kind TEXT NOT NULL,
-    r_amplitude REAL,
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_review_backups_path ON review_backups(path);
-CREATE INDEX IF NOT EXISTS idx_backup_beats_backup ON backup_beats(backup_id);
+CREATE INDEX IF NOT EXISTS idx_review_actions_key ON review_actions(path, size, mtime, id);
+CREATE INDEX IF NOT EXISTS idx_review_versions_key ON review_versions(path, size, mtime, created_at);
+CREATE INDEX IF NOT EXISTS idx_review_versions_hash ON review_versions(content_hash);
 CREATE INDEX IF NOT EXISTS idx_arrhythmia_ranges_file ON arrhythmia_ranges(file_id);
 """
+
+
+# Every change to a file's review counts in files.review_revision (see the
+# column). Mostly by triggers, so no edit path can miss it: every change to
+# bad-data marks, arrhythmia ranges and manual edits, and every beat update
+# (the review decisions). Not beat inserts and deletes: those come in bulk
+# (150k rows on detection, a report or a restore), and a trigger on each row
+# makes SQLite journal every statement, several times slower; the few
+# functions that add or remove beats call mark_review_changed once instead.
+_TRIGGERS = (
+    ("beats", ("UPDATE",)),
+    ("bad_data_marks", ("INSERT", "UPDATE", "DELETE")),
+    ("arrhythmia_ranges", ("INSERT", "UPDATE", "DELETE")),
+    ("manual_beat_edits", ("INSERT", "UPDATE", "DELETE")),
+)
+TRIGGERS_SQL = "\n".join(
+    f"CREATE TRIGGER IF NOT EXISTS {table}_{event.lower()}_revision AFTER {event} ON {table} "
+    f"BEGIN UPDATE files SET review_revision = review_revision + 1 "
+    f"WHERE id = {'OLD' if event == 'DELETE' else 'NEW'}.file_id; END;"
+    for table, events in _TRIGGERS
+    for event in events
+)
+
+
+def mark_review_changed(conn: sqlite3.Connection, file_id: int) -> None:
+    """Count a change to the file's review that no trigger sees (beats added
+    or removed). Part of the caller's transaction."""
+    conn.execute("UPDATE files SET review_revision = review_revision + 1 WHERE id=?", (file_id,))
 
 
 def default_db_path() -> str:
@@ -188,7 +237,7 @@ def default_db_path() -> str:
 # Stored in the database file itself (PRAGMA user_version), so a file that is
 # deleted and recreated (Settings > reset database) is correctly seen as
 # un-initialised again, which a per-path in-process flag would not notice.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 _schema_lock = threading.Lock()
 
 # How long a connection waits on another writer before "database is locked".
@@ -196,7 +245,11 @@ _schema_lock = threading.Lock()
 BUSY_TIMEOUT_SECONDS = 30
 
 
-def connect(db_path: str) -> sqlite3.Connection:
+def connect(db_path: str, *, upgrade_snapshot: bool = True) -> sqlite3.Connection:
+    """A connection to the review database, created or upgraded to the
+    current schema. An upgrade of a database that holds data takes a snapshot
+    of it first (see backend/snapshots.py); `upgrade_snapshot=False` for a
+    copy that is not the app's own database (an unpacked snapshot)."""
     conn = sqlite3.connect(db_path, timeout=BUSY_TIMEOUT_SECONDS)
     try:
         conn.row_factory = sqlite3.Row
@@ -209,19 +262,36 @@ def connect(db_path: str) -> sqlite3.Connection:
             # lost on power failure. Not worth the fsync per commit here.
             conn.execute("PRAGMA synchronous=NORMAL")
         if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
-            _init_schema(conn)
+            _init_schema(conn, db_path if upgrade_snapshot else None)
     except BaseException:
         conn.close()
         raise
     return conn
 
 
-def _init_schema(conn: sqlite3.Connection) -> None:
-    """Create/upgrade the tables. Runs once per database file, not per request."""
+def _init_schema(conn: sqlite3.Connection, snapshot_path: str | None = None) -> None:
+    """Create/upgrade the tables. Runs once per database file, not per request.
+    Upgrading a database that already has tables snapshots `snapshot_path`
+    first, so a failed upgrade can be undone."""
     with _schema_lock:
         # Another thread may have finished while this one waited for the lock.
         if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
             return
+        if snapshot_path is not None and conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')"
+        ).fetchone()[0]:
+            from backend import snapshots
+
+            try:
+                snapshots.create_snapshot(
+                    snapshot_path, snapshots.REASON_UPGRADE, raw_fallback=True
+                )
+            except Exception:
+                # The upgrade still runs: without it the app cannot open the
+                # database at all.
+                logging.getLogger(__name__).exception(
+                    "Could not snapshot the database before upgrading it"
+                )
         conn.executescript(SCHEMA_SQL)
         # Databases created before manual beat editing / the uncertain mark /
         # replacing a review with a report / dated bad-data marks lack these
@@ -234,8 +304,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             ("files", "source_report_at", "TEXT"),
             ("bad_data_marks", "created_at", "TEXT"),
             ("bad_data_marks", "updated_at", "TEXT"),
-            ("backup_bad_data_marks", "created_at", "TEXT"),
-            ("backup_bad_data_marks", "updated_at", "TEXT"),
+            ("files", "review_revision", "INTEGER NOT NULL DEFAULT 0"),
+            ("files", "versioned_revision", "INTEGER NOT NULL DEFAULT 0"),
         ):
             existing = {
                 row["name"] for row in conn.execute(f"PRAGMA table_info({table})")
@@ -248,6 +318,11 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                 # Another process upgraded the file between the check and here.
                 if "duplicate column" not in str(e).lower():
                     raise
+        conn.executescript(TRIGGERS_SQL)
+        # Review backups (schema 5 and before) become event versions.
+        from backend import versions
+
+        versions.migrate_backups(conn)
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         conn.commit()
 
@@ -322,35 +397,33 @@ def adopt_previous_version(
     conn: sqlite3.Connection, row: sqlite3.Row, size: int, mtime: float
 ) -> sqlite3.Row | None:
     """Make the saved review in `row` (an earlier version of the file) the
-    review of the file as it is now (`size`, `mtime`), with its backups.
+    review of the file as it is now (`size`, `mtime`), with its version
+    history.
 
     A review the file as it is now already has (the one started since it was
-    opened) makes way: it is backed up first when there is anything in it
-    (`BACKUP_REASON_EARLIER`), then removed. Returns that backup, if any."""
+    opened) makes way: it is kept as a version first when it holds review
+    work (reason `earlier`), then removed. Returns that version, if any."""
+    from backend import actions, versions
+
     try:
         conn.execute("BEGIN IMMEDIATE")
-        backup = None
+        kept = None
         current = get_file_row(conn, row["path"], size, mtime)
         if current is not None:
-            # Only review work is worth a backup, not beats merely detected.
-            worked = conn.execute(
-                "SELECT EXISTS(SELECT 1 FROM beats WHERE file_id=:id AND review_state != 'unreviewed') "
-                "OR EXISTS(SELECT 1 FROM bad_data_marks WHERE file_id=:id) "
-                "OR EXISTS(SELECT 1 FROM arrhythmia_ranges WHERE file_id=:id) "
-                "OR EXISTS(SELECT 1 FROM manual_beat_edits WHERE file_id=:id)",
-                {"id": current["id"]},
-            ).fetchone()[0]
-            if worked:
-                backup = create_backup(conn, current, BACKUP_REASON_EARLIER)
+            # Only review work is worth keeping, not beats merely detected.
+            if versions.has_review_work(conn, current["id"]):
+                kept = versions.create_version(
+                    conn, current, versions.KIND_EVENT, versions.REASON_EARLIER
+                )
             clear_file_rows(conn, current["id"])
             conn.execute("DELETE FROM files WHERE id=?", (current["id"],))
         conn.execute("UPDATE files SET size=?, mtime=? WHERE id=?", (size, mtime, row["id"]))
-        conn.execute(
-            "UPDATE review_backups SET size=?, mtime=? WHERE path=? AND size=? AND mtime=?",
-            (size, mtime, row["path"], row["size"], row["mtime"]),
-        )
+        versions.move_versions(conn, row["path"], (row["size"], row["mtime"]), (size, mtime))
+        actions.move_actions(conn, row["path"], (row["size"], row["mtime"]), (size, mtime))
+        if current is not None:
+            actions.record_bulk(conn, (row["path"], size, mtime), versions.REASON_EARLIER, kept, commit=False)
         conn.commit()
-        return backup
+        return kept
     except BaseException:
         conn.rollback()
         raise
@@ -836,6 +909,7 @@ def insert_beat(
         "manual_added_at) VALUES (?, ?, ?, ?, ?, 'unreviewed', ?)",
         (file_id, ts, rr, r_amplitude, hr, manual_added_at),
     )
+    mark_review_changed(conn, file_id)
     conn.commit()
 
 
@@ -902,6 +976,8 @@ def delete_beat(conn: sqlite3.Connection, file_id: int, ts: float) -> bool:
     to beat counts, rate statistics, and the exported report.
     """
     cursor = conn.execute("DELETE FROM beats WHERE file_id=? AND ts=?", (file_id, ts))
+    if cursor.rowcount:
+        mark_review_changed(conn, file_id)
     conn.commit()
     return cursor.rowcount > 0
 
@@ -1024,7 +1100,7 @@ def carry_review(beat_df: pd.DataFrame, review_state: dict, confirmed_categories
     """The saved review (`review_state`, `confirmed_categories`, keyed by the
     saved beats' ts) moved onto `beat_df`'s beats: each saved beat to the
     same beat in `beat_df` (match_beats). What could not be carried is listed
-    in `dropped`, so the caller can keep a backup and say so."""
+    in `dropped`, so the caller can keep a version and say so."""
     pairs = match_beats(beat_df["ts"].tolist() if len(beat_df) else [], review_state.keys())
     state = {pairs[ts]: value for ts, value in review_state.items() if ts in pairs}
     categories = {
@@ -1219,210 +1295,11 @@ def write_beats(
             (int(uncertain) for _, _, uncertain in review_values),
         ),
     )
-
-
-# ---------------------------------------------------------------------------
-# Review backups (taken before a report replaces a file's review)
-# ---------------------------------------------------------------------------
-
-BACKUP_RETENTION_DAYS = 7
-# How long a backup can be kept for, in days (what the app offers is 7, 14 or
-# 30; anything in between is accepted).
-BACKUP_MIN_DAYS = 1
-BACKUP_MAX_DAYS = 90
-
-
-def backup_days(days) -> int:
-    """`days` as a backup retention the app accepts (the default when unset)."""
-    try:
-        value = int(days)
-    except (TypeError, ValueError):
-        return BACKUP_RETENTION_DAYS
-    return min(max(value, BACKUP_MIN_DAYS), BACKUP_MAX_DAYS)
-# Backups kept per recording; replacing more often than this drops the oldest.
-MAX_BACKUPS_PER_FILE = 5
-
-_BEAT_COPY_COLUMNS = (
-    "ts, rr, r_amplitude, hr, bradycardia_absolute, tachycardia_absolute, "
-    "skipped_beat, prem_beat, abn_cluster, any_arrhythmia, other_arrhythmia, "
-    "review_state, reassigned_category, manual_added_at, uncertain"
-)
-_MARK_COPY_COLUMNS = "start, stop, created_at, updated_at"
-_RANGE_COPY_COLUMNS = "start, stop, categories, uncertain, note, created_at, updated_at"
+    mark_review_changed(conn, file_id)
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _delete_backups(conn: sqlite3.Connection, ids: list[int]) -> None:
-    for backup_id in ids:
-        for table in (
-            "backup_beats",
-            "backup_bad_data_marks",
-            "backup_arrhythmia_ranges",
-            "backup_manual_beat_edits",
-        ):
-            conn.execute(f"DELETE FROM {table} WHERE backup_id=?", (backup_id,))
-        conn.execute("DELETE FROM review_backups WHERE id=?", (backup_id,))
-
-
-def purge_expired_backups(conn: sqlite3.Connection) -> int:
-    """Drop (and commit dropping) every backup past its expiry. Returns how
-    many went. Must not be called inside another transaction."""
-    ids = [
-        row["id"]
-        for row in conn.execute(
-            "SELECT id FROM review_backups WHERE expires_at <= ?", (_now_iso(),)
-        ).fetchall()
-    ]
-    if ids:
-        _delete_backups(conn, ids)
-        conn.commit()
-    return len(ids)
-
-
-def create_backup(
-    conn: sqlite3.Connection,
-    file_row: sqlite3.Row,
-    replaced_by: str | None,
-    days: int = BACKUP_RETENTION_DAYS,
-) -> sqlite3.Row:
-    """Copy the file's whole saved review (its `files` row, beats, bad-data
-    marks, arrhythmia ranges and manual edits) aside, to expire after `days`, and drop the
-    oldest backups beyond MAX_BACKUPS_PER_FILE. Part of the caller's
-    transaction: nothing is committed here."""
-    created = datetime.now(timezone.utc)
-    cursor = conn.execute(
-        "INSERT INTO review_backups (path, size, mtime, created_at, expires_at, "
-        "replaced_by, channel, beat_settings_json, arrhythmia_settings_json, "
-        "source_report, source_report_at, file_updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            file_row["path"],
-            file_row["size"],
-            file_row["mtime"],
-            created.isoformat(),
-            (created + timedelta(days=days)).isoformat(),
-            replaced_by,
-            file_row["channel"],
-            file_row["beat_settings_json"],
-            file_row["arrhythmia_settings_json"],
-            file_row["source_report"],
-            file_row["source_report_at"],
-            file_row["updated_at"],
-        ),
-    )
-    backup_id = cursor.lastrowid
-    file_id = file_row["id"]
-    conn.execute(
-        f"INSERT INTO backup_beats (backup_id, {_BEAT_COPY_COLUMNS}) "
-        f"SELECT ?, {_BEAT_COPY_COLUMNS} FROM beats WHERE file_id=? ORDER BY ts",
-        (backup_id, file_id),
-    )
-    conn.execute(
-        f"INSERT INTO backup_bad_data_marks (backup_id, {_MARK_COPY_COLUMNS}) "
-        f"SELECT ?, {_MARK_COPY_COLUMNS} FROM bad_data_marks WHERE file_id=? ORDER BY id",
-        (backup_id, file_id),
-    )
-    conn.execute(
-        f"INSERT INTO backup_arrhythmia_ranges (backup_id, {_RANGE_COPY_COLUMNS}) "
-        f"SELECT ?, {_RANGE_COPY_COLUMNS} FROM arrhythmia_ranges WHERE file_id=? ORDER BY id",
-        (backup_id, file_id),
-    )
-    conn.execute(
-        "INSERT INTO backup_manual_beat_edits (backup_id, ts, kind, r_amplitude, "
-        "created_at) SELECT ?, ts, kind, r_amplitude, created_at "
-        "FROM manual_beat_edits WHERE file_id=? ORDER BY id",
-        (backup_id, file_id),
-    )
-
-    older = [
-        row["id"]
-        for row in conn.execute(
-            "SELECT id FROM review_backups WHERE path=? AND size=? AND mtime=? "
-            "ORDER BY id DESC",
-            (file_row["path"], file_row["size"], file_row["mtime"]),
-        ).fetchall()
-    ][MAX_BACKUPS_PER_FILE:]
-    _delete_backups(conn, older)
-    return conn.execute(
-        "SELECT * FROM review_backups WHERE id=?", (backup_id,)
-    ).fetchone()
-
-
-def backup_details(conn: sqlite3.Connection, row: sqlite3.Row | None) -> dict | None:
-    """What the app shows about a backup: when it was made and until when it
-    is kept (and for how many days), what it holds (beats, reviewed beats,
-    decisions, bad-data ranges, channel, the report its review came from),
-    why it was made (`reason`: report, restore, redetect, channel, fresh or
-    earlier), and how many older backups of the same recording are
-    kept besides it. None for no backup."""
-    if row is None:
-        return None
-    counts = conn.execute(
-        "SELECT COUNT(*) AS beats, "
-        "COALESCE(SUM(review_state != 'unreviewed'), 0) AS reviewed, "
-        "COALESCE(SUM(review_state IN ('confirmed', 'rejected')), 0) AS decided "
-        "FROM backup_beats WHERE backup_id=?",
-        (row["id"],),
-    ).fetchone()
-    marks = conn.execute(
-        "SELECT COUNT(*) FROM backup_bad_data_marks WHERE backup_id=?", (row["id"],)
-    ).fetchone()[0]
-    ranges = conn.execute(
-        "SELECT COUNT(*) FROM backup_arrhythmia_ranges WHERE backup_id=?", (row["id"],)
-    ).fetchone()[0]
-    older = conn.execute(
-        "SELECT COUNT(*) FROM review_backups WHERE path=? AND size=? AND mtime=? "
-        "AND id < ? AND expires_at > ?",
-        (row["path"], row["size"], row["mtime"], row["id"], _now_iso()),
-    ).fetchone()[0]
-    try:
-        span = datetime.fromisoformat(row["expires_at"]) - datetime.fromisoformat(row["created_at"])
-        days = max(1, round(span.total_seconds() / 86400))
-    except (TypeError, ValueError):
-        days = BACKUP_RETENTION_DAYS
-    reason = _BACKUP_REASONS.get(row["replaced_by"], "report")
-    return {
-        "id": row["id"],
-        "created_at": row["created_at"],
-        "expires_at": row["expires_at"],
-        "days": days,
-        "replaced_by": row["replaced_by"] if reason == "report" else None,
-        "made_by_restore": reason == "restore",
-        "reason": reason,
-        "beats": counts["beats"],
-        "reviewed": counts["reviewed"],
-        "decided": counts["decided"],
-        "bad_data_marks": marks,
-        "arrhythmia_ranges": ranges,
-        "channel": row["channel"],
-        "source_report": row["source_report"],
-        "older_backups": older,
-    }
-
-
-def latest_backup(
-    conn: sqlite3.Connection, path: str, size: int, mtime: float
-) -> sqlite3.Row | None:
-    """The newest unexpired backup of this file's review, if any."""
-    return conn.execute(
-        "SELECT * FROM review_backups WHERE path=? AND size=? AND mtime=? "
-        "AND expires_at > ? ORDER BY id DESC LIMIT 1",
-        (path, size, mtime, _now_iso()),
-    ).fetchone()
-
-
-def list_backups(
-    conn: sqlite3.Connection, path: str, size: int, mtime: float
-) -> list[sqlite3.Row]:
-    """Every unexpired backup of this file's review, newest first."""
-    return conn.execute(
-        "SELECT * FROM review_backups WHERE path=? AND size=? AND mtime=? "
-        "AND expires_at > ? ORDER BY id DESC",
-        (path, size, mtime, _now_iso()),
-    ).fetchall()
 
 
 def has_saved_review(conn: sqlite3.Connection, file_id: int) -> bool:
@@ -1437,98 +1314,7 @@ def clear_file_rows(conn: sqlite3.Connection, file_id: int) -> None:
     """Delete the file's beats, manual edits, bad-data marks and arrhythmia
     ranges, keeping its `files` row. Part of the caller's transaction."""
     conn.execute("DELETE FROM beats WHERE file_id=?", (file_id,))
+    mark_review_changed(conn, file_id)
     conn.execute("DELETE FROM manual_beat_edits WHERE file_id=?", (file_id,))
     conn.execute("DELETE FROM bad_data_marks WHERE file_id=?", (file_id,))
     conn.execute("DELETE FROM arrhythmia_ranges WHERE file_id=?", (file_id,))
-
-
-RESTORED_FROM_BACKUP = "(restored an earlier review)"
-# Why a backup was made when no report replaced the review (`replaced_by`).
-BACKUP_REASON_REDETECT = "(beat detection was run again)"
-BACKUP_REASON_CHANNEL = "(switched channel)"
-BACKUP_REASON_FRESH = "(started fresh)"
-BACKUP_REASON_EARLIER = "(continued the review of an earlier version)"
-_BACKUP_REASONS = {
-    BACKUP_REASON_EARLIER: "earlier",
-    RESTORED_FROM_BACKUP: "restore",
-    BACKUP_REASON_REDETECT: "redetect",
-    BACKUP_REASON_CHANNEL: "channel",
-    BACKUP_REASON_FRESH: "fresh",
-}
-
-
-def restore_backup(
-    conn: sqlite3.Connection, backup: sqlite3.Row, days: int = BACKUP_RETENTION_DAYS
-) -> tuple[int, sqlite3.Row | None]:
-    """Put a backup back as the file's saved review and delete that backup,
-    in one transaction. The review saved now is not thrown away: it is backed
-    up first (when there is any) and kept for `days`, so restoring is a swap
-    that can itself be undone. Returns (the file's id, the backup of the
-    review it replaced).
-    Raises LookupError if the backup was deleted (expired and purged) after
-    it was read."""
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        # Read again inside the write transaction: a purge of expired backups
-        # committed since `backup` was read would otherwise leave this copying
-        # nothing back over the review it is about to clear.
-        if (
-            conn.execute(
-                "SELECT 1 FROM review_backups WHERE id=?", (backup["id"],)
-            ).fetchone()
-            is None
-        ):
-            raise LookupError("The backup expired and was removed.")
-        current = get_file_row(conn, backup["path"], backup["size"], backup["mtime"])
-        kept = None
-        if current is not None:
-            if has_saved_review(conn, current["id"]):
-                kept = create_backup(conn, current, RESTORED_FROM_BACKUP, days)
-            clear_file_rows(conn, current["id"])
-        file_id = upsert_file(
-            conn,
-            backup["path"],
-            backup["size"],
-            backup["mtime"],
-            channel=backup["channel"],
-            beat_settings_json=backup["beat_settings_json"],
-            arrhythmia_settings_json=backup["arrhythmia_settings_json"],
-            source_report=backup["source_report"],
-            source_report_at=backup["source_report_at"],
-            commit=False,
-        )
-        conn.execute(
-            f"INSERT INTO beats (file_id, {_BEAT_COPY_COLUMNS}) "
-            f"SELECT ?, {_BEAT_COPY_COLUMNS} FROM backup_beats WHERE backup_id=? "
-            "ORDER BY ts",
-            (file_id, backup["id"]),
-        )
-        conn.execute(
-            f"INSERT INTO bad_data_marks (file_id, {_MARK_COPY_COLUMNS}) "
-            f"SELECT ?, {_MARK_COPY_COLUMNS} FROM backup_bad_data_marks WHERE backup_id=? "
-            "ORDER BY rowid",
-            (file_id, backup["id"]),
-        )
-        conn.execute(
-            f"INSERT INTO arrhythmia_ranges (file_id, {_RANGE_COPY_COLUMNS}) "
-            f"SELECT ?, {_RANGE_COPY_COLUMNS} FROM backup_arrhythmia_ranges "
-            "WHERE backup_id=? ORDER BY rowid",
-            (file_id, backup["id"]),
-        )
-        conn.execute(
-            "INSERT INTO manual_beat_edits (file_id, ts, kind, r_amplitude, "
-            "created_at) SELECT ?, ts, kind, r_amplitude, created_at "
-            "FROM backup_manual_beat_edits WHERE backup_id=? ORDER BY rowid",
-            (file_id, backup["id"]),
-        )
-        if backup["file_updated_at"]:
-            conn.execute(
-                "UPDATE files SET updated_at=? WHERE id=?",
-                (backup["file_updated_at"], file_id),
-            )
-        _delete_backups(conn, [backup["id"]])
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
-    return file_id, kept

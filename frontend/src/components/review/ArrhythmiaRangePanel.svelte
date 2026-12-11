@@ -12,12 +12,14 @@
   import { formatDuration, formatEditTime } from '../../lib/format'
   import { formatTime, type TimeStyle } from '../../lib/timeFormat'
   import Icon from '../shared/Icon.svelte'
+  import ActionHistory from './ActionHistory.svelte'
 
   // The editor of one period of arrhythmia (an arrhythmia range, from one
   // beat to another): its categories (at least one), an Unsure mark and a
   // note. The parent keys this component on the period, so its fields start
   // from what is saved.
   let {
+    path = null,
     range,
     beats,
     timeStyle,
@@ -28,6 +30,8 @@
     onClose,
     onShow,
   }: {
+    // The recording, for the period's history (none: not shown).
+    path?: string | null
     range: ArrhythmiaRange
     // How many beats it holds, when known.
     beats: number | null
@@ -179,6 +183,10 @@
     {/if}
   </div>
   <p class="range-hint">Drag either edge of the period on the graph to move it to another beat.</p>
+
+  {#if path}
+    <ActionHistory {path} target={{ range: range.id }} formatTs={(ts) => formatTime(ts, timeStyle, 3)} />
+  {/if}
 </section>
 
 <style>

@@ -1,5 +1,5 @@
 // Asks App.svelte to remount the review screen of one recording, so it reads
-// the saved review again from scratch (after a report replaced it, or a backup
+// the saved review again from scratch (after a report replaced it, or a version
 // was restored). The screen seeds most of its state once on mount, so a
 // remount is the one reliable way to show a review that changed underneath it.
 

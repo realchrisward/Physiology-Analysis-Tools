@@ -20,27 +20,16 @@ import type {
   FileSummariesResult,
   PersistBeatsResult,
   ReportResult,
-  RestoreBackupResult,
 } from './types'
 
 export function getFileState(path: string): Promise<FileStateResult> {
   return apiGet('/files/state', { path })
 }
 
-// Counts only (beats, reviewed beats, bad-data marks) plus any backup: what
-// replacing the saved review would discard.
+// Counts only (beats, reviewed beats, bad-data marks) and how many versions
+// are kept: what replacing the saved review would replace.
 export function getFileStateSummary(path: string): Promise<FileStateSummaryResult> {
   return apiGet('/files/state/summary', { path })
-}
-
-// Puts back the review a report replaced (the newest unexpired backup).
-// The review it swaps out is kept as a backup in turn, for `days`. Restores
-// the newest backup unless `backupId` names another.
-export function restoreReviewBackup(path: string, days: number = 7, backupId?: number): Promise<RestoreBackupResult> {
-  return afterReviewChange(
-    apiPost('/files/state/restore-backup', 'POST', { path, days, backup_id: backupId }),
-    path,
-  )
 }
 
 // Continues the review saved for an earlier version of the file (it was
@@ -99,7 +88,7 @@ export function updateBeatCategory(
 }
 
 export function addBadData(path: string, start: number, stop: number): Promise<BadDataAddResult> {
-  return apiPost('/files/bad-data', 'POST', { path, start, stop })
+  return afterReviewChange(apiPost('/files/bad-data', 'POST', { path, start, stop }), path)
 }
 
 export function updateBadData(
@@ -108,11 +97,11 @@ export function updateBadData(
   start: number,
   stop: number,
 ): Promise<BadDataUpdateResult> {
-  return apiPost('/files/bad-data', 'PATCH', { path, id, start, stop })
+  return afterReviewChange(apiPost('/files/bad-data', 'PATCH', { path, id, start, stop }), path)
 }
 
 export function deleteBadData(path: string, id: number): Promise<BadDataDeleteResult> {
-  return apiPost('/files/bad-data', 'DELETE', { path, id })
+  return afterReviewChange(apiPost('/files/bad-data', 'DELETE', { path, id }), path)
 }
 
 // What an arrhythmia range holds besides its span.

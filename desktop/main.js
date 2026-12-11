@@ -127,8 +127,27 @@ function createWindow() {
 }
 
 let stopBackend = null
+let backendPort = null
 let backendReady = false
 let quitting = false
+
+// Before the backend stops: a checkpoint of every review changed since its
+// newest version (version history, see backend/versions.py). Bounded, so a
+// stuck backend never holds up quitting; the reviews themselves are already
+// saved, only this checkpoint would be missing.
+async function checkpointBeforeQuit(port) {
+  if (!port) return
+  try {
+    await fetch(`http://127.0.0.1:${port}/files/versions/checkpoint-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-PAT-Token': backendToken },
+      body: JSON.stringify({ reason: 'quit' }),
+      signal: AbortSignal.timeout(10_000),
+    })
+  } catch {
+    // Quit anyway.
+  }
+}
 
 // The backend died on its own (crash, OOM-kill) after a successful start.
 // Without this the window just fills with "Failed to fetch".
@@ -136,6 +155,7 @@ function handleBackendExit({ code, signal, stderrTail }) {
   if (quitting) return
   backendReady = false
   stopBackend = null
+  backendPort = null
 
   const status = signal ? `signal ${signal}` : `exit code ${code}`
   const tail = (stderrTail || '').trim().slice(-1500)
@@ -182,6 +202,7 @@ async function startApp() {
       return
     }
     stopBackend = stop
+    backendPort = port
     backendReady = true
     ipcMain.handle('get-backend-port', () => port)
     ipcMain.handle('get-backend-token', () => backendToken)
@@ -274,8 +295,12 @@ app.on('before-quit', (event) => {
   if (!stopBackend) return
   event.preventDefault()
   const stop = stopBackend
+  const port = backendPort
   stopBackend = null
-  stop().finally(() => app.quit())
+  backendPort = null
+  checkpointBeforeQuit(port)
+    .then(() => stop())
+    .finally(() => app.quit())
 })
 
 app.on('activate', () => {

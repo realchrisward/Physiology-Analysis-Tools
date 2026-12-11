@@ -1,5 +1,6 @@
 import hmac
 import os
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,8 +16,12 @@ from backend.db_routes import router as db_router
 from backend.files import router as files_router
 from backend.flag_lists import router as flag_lists_router
 from backend.models import FileImportResult
+from backend import recovery
+from backend.recovery import router as recovery_router
 from backend.reports import router as reports_router
 from backend.settings import router as settings_router
+from backend.version_routes import router as version_router
+from backend.action_routes import router as action_router
 from backend.windowing import router as windowing_router
 
 # Origins the Electron renderer loads from: the Vite dev server, and "null"
@@ -65,8 +70,19 @@ class ApiTokenMiddleware:
         return False
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Only when a server runs the app (uvicorn), not when tests create one:
+    # the startup integrity check and the daily database snapshots.
+    recovery.start(app)
+    try:
+        yield
+    finally:
+        recovery.stop(app)
+
+
 def create_app(db_path: str | None = None) -> FastAPI:
-    app = FastAPI(title="Physiology Analysis Tools Backend")
+    app = FastAPI(title="Physiology Analysis Tools Backend", lifespan=lifespan)
     app.state.imported_files: dict[str, FileImportResult] = {}
     app.state.signal_cache: dict[str, dict] = {}
     app.state.beat_settings = heartbeat_detection.Settings()
@@ -96,6 +112,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # (see backend/recording_settings.py).
     app.state.recording_settings: dict[str, dict] = {}
     app.state.db_path = db_path if db_path is not None else db.default_db_path()
+    # The live database's integrity check (see backend/recovery.py): None
+    # until one has run.
+    app.state.integrity = None
 
     # Starlette puts the most recently added middleware outermost. The token
     # check is added first so CORS wraps it: preflights are answered by CORS
@@ -126,6 +145,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
     app.include_router(beat_editing_router)
     app.include_router(flag_lists_router)
     app.include_router(reports_router)
+    app.include_router(recovery_router)
+    app.include_router(version_router)
+    app.include_router(action_router)
 
     return app
 

@@ -3,7 +3,8 @@
   import ImportScreen from './components/import/ImportScreen.svelte'
   import ReviewWorkspace from './components/review/ReviewWorkspace.svelte'
   import UncertainLeaveDialog from './components/review/UncertainLeaveDialog.svelte'
-  import SettingsDialog from './components/settings/SettingsDialog.svelte'
+  import SettingsDialog, { type TabId as SettingsTab } from './components/settings/SettingsDialog.svelte'
+  import DatabaseIntegrityNotice from './components/shell/DatabaseIntegrityNotice.svelte'
   import Sidebar from './components/shell/Sidebar.svelte'
   import Icon from './components/shared/Icon.svelte'
   import FlagListImportDialog from './components/flags/FlagListImportDialog.svelte'
@@ -11,6 +12,7 @@
   import { autoOpenRequest, fileRegistry, reviewNavigation, type ReviewSelection } from './lib/stores/fileRegistry.svelte'
   import { recordRecentFile } from './lib/stores/recentFiles.svelte'
   import { reviewReload } from './lib/stores/reviewReload.svelte'
+  import { checkpointOnLeave } from './lib/api/versions'
   import { closeFlagImportDialog, flagImportDialog, flagSession, getFlagProject } from './lib/stores/flagProjects.svelte'
   import {
     answerLeave,
@@ -66,6 +68,8 @@
   // `selectedFile` would throw.
   let shownFile: ReviewSelection | null = $state(null)
   let settingsOpen: boolean = $state(false)
+  // The tab Settings opens on: Database when the integrity notice opens it.
+  let settingsTab: SettingsTab = $state('general')
   let sidebarCollapsedIn: Record<View, boolean> = $state(loadSidebarCollapsed())
   let sidebarCollapsed: boolean = $derived(sidebarCollapsedIn[view])
 
@@ -92,7 +96,15 @@
     openReview(row)
   }
 
+  // Leaving a recording saves a checkpoint of its review in its version
+  // history, when the review changed since its newest version (the backend
+  // decides). Not on a reload of the same recording (a restore, a report).
+  function leaveRecording(path: string | undefined) {
+    if (path) void checkpointOnLeave(path)
+  }
+
   function openReview(row: ReviewSelection) {
+    if (selectedFile && selectedFile.path !== row.path) leaveRecording(selectedFile.path)
     selectedFile = row
     shownFile = row
     reviewNavigation.seq += 1
@@ -120,10 +132,14 @@
   function handleBack() {
     if (hasPendingUncertain()) {
       void confirmLeave().then((leave) => {
-        if (leave) view = 'import'
+        if (leave) {
+          leaveRecording(selectedFile?.path)
+          view = 'import'
+        }
       })
       return
     }
+    leaveRecording(selectedFile?.path)
     view = 'import'
   }
 
@@ -133,6 +149,7 @@
   // questioned: an unsaved "uncertain" mark simply goes with the file.
   function handleFilesCleared() {
     clearPendingUncertain()
+    leaveRecording(selectedFile?.path)
     selectedFile = null
     view = 'import'
   }
@@ -271,7 +288,7 @@
            same "start clean" approach already used for `{#key
            activeChannel}` inside EcgGraph. -->
       <!-- …and on the recording's reload counter: a report replacing its
-           review (or a backup being restored) remounts it the same way, so it
+           review (or a version being restored) remounts it the same way, so it
            reads the saved review again from scratch. -->
       {#key `${shownFile.path}\n${reviewReload.seq[shownFile.path] ?? 0}`}
         <ReviewWorkspace
@@ -283,8 +300,21 @@
     {/if}
   </main>
 
+  <DatabaseIntegrityNotice
+    onOpenSettings={() => {
+      settingsTab = 'database'
+      settingsOpen = true
+    }}
+  />
+
   {#if settingsOpen}
-    <SettingsDialog onClose={() => (settingsOpen = false)} />
+    <SettingsDialog
+      initialTab={settingsTab}
+      onClose={() => {
+        settingsOpen = false
+        settingsTab = 'general'
+      }}
+    />
   {/if}
 
   {#if flagImportDialog.open}
