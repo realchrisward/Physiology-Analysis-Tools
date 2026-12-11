@@ -63,6 +63,8 @@ REASON_CHANNEL = "channel"
 REASON_FRESH = "fresh"
 REASON_EARLIER = "earlier"
 REASON_SNAPSHOT = "snapshot"
+# Brought back from a storage cleanup archive (backend/storage.py).
+REASON_ARCHIVE = "archive"
 REASON_CHECKPOINT = "checkpoint"
 REASON_LEAVE = "leave"
 REASON_QUIT = "quit"
@@ -750,6 +752,8 @@ def thin(conn: sqlite3.Connection, settings, key=None) -> int:
             conn.execute(f"DELETE FROM review_versions WHERE id IN ({', '.join('?' for _ in chunk)})", chunk)
         _collect_garbage(conn)
     conn.commit()
+    if ids:
+        db.reclaim_space(conn)
     return len(ids)
 
 
@@ -789,6 +793,8 @@ def thin_to_budget(conn: sqlite3.Connection, budget_bytes: int) -> int:
         _collect_garbage(conn)
         removed += 1
     conn.commit()
+    if removed:
+        db.reclaim_space(conn)
     return removed
 
 

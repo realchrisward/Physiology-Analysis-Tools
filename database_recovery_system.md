@@ -203,7 +203,7 @@ Everything that makes up the recording's review, in one compressed payload:
 
 | Kind | Made when | Reason tags |
 |---|---|---|
-| **Event** | Before any action that rewrites the whole review or many beats at once | `report` (with the report's path), `restore`, `redetect`, `channel`, `fresh`, `earlier`, `snapshot` |
+| **Event** | Before any action that rewrites the whole review or many beats at once | `report` (with the report's path), `restore`, `redetect`, `channel`, `fresh`, `earlier`, `snapshot`, `archive` (brought back from a storage cleanup archive) |
 | **Checkpoint** | Automatically while editing: every 10 minutes of changes, when the user leaves the recording, and when the app closes | `checkpoint`, `leave`, `quit` |
 | **Manual** | **Save a version** in the Version history panel, with an optional name; or the review at a moment, rebuilt from the action log (section 5) | `manual`, `rebuilt` |
 
@@ -534,27 +534,54 @@ From a scratch database of 40 recordings × 150,000 beats:
 
 ### Improvements
 
-- **Stored summary counts.** A `file_summaries` table (or columns on
-  `files`) holding beats, mean HR, arrhythmia beats, to-review, reviewed,
-  uncertain, bad-data marks and arrhythmia ranges, updated in the same
-  transaction as every review write. Home and the sidebar read it directly
-  instead of re-counting every beat of every listed recording (`/files/summaries`).
-- **Space reclaim.** `PRAGMA auto_vacuum=INCREMENTAL` (set once, with a
-  one-time `VACUUM` to convert an existing file), and `incremental_vacuum`
-  after thinning, cleanup or Start fresh, so deleted data gives disk space
-  back.
-- **Missing indexes:** `bad_data_marks(file_id)`, `manual_beat_edits(file_id)`,
-  and indexes for the new `review_versions(path, size, mtime, created_at)` and
-  `review_actions(path, size, mtime, id)`.
-- **Enforced relationships.** `PRAGMA foreign_keys=ON` with
-  `ON DELETE CASCADE` from `files` to beats, marks, ranges and manual edits,
-  so deleting a recording's review cannot miss a table. (Existing tables are
-  rebuilt by a schema upgrade.)
+Made by schema 8 (an `upgrade` snapshot is taken first, as for every
+upgrade).
+
+- **Stored summary counts.** A `file_summaries` table, one row per `files`
+  row: beats, mean HR, arrhythmia beats, to review, reviewed, decided,
+  touched (any review state but unreviewed), uncertain, bad-data marks and
+  arrhythmia ranges, with the `review_revision` they were counted at.
+  `db.review_counts` returns the stored row while that revision is the
+  recording's revision now, else counts again and stores the result. This
+  replaces the earlier plan of updating the counts in the same transaction as
+  every review write: every write already moves the revision (section 4,
+  change tracking), so a stale row is never used, and no write path has to
+  maintain counts. A count is stored only if the revision did not move while
+  it was counted; the write is best effort (it waits at most 200 ms for
+  another write, and is skipped on any error). Home, the sidebar
+  (`/files/summaries`), the earlier-version notice and storage cleanup read
+  it. Measured: 20 recordings × 150,000 beats, 3.3 s to count the first
+  time, about 1 ms after.
+- **Space reclaim.** A new database is created with
+  `PRAGMA auto_vacuum=INCREMENTAL` (set before its first table, and before
+  WAL mode). An existing one is switched during the schema 8 upgrade by a
+  `VACUUM`, when it is at most 512 MB and the disk has twice its size free;
+  a larger one is switched from Settings > Database > Storage
+  (**Compact the database**, with a confirmation, since it rewrites the file:
+  the upgrade with it measured 14 s for 270 MB). `db.reclaim_space`
+  (`PRAGMA incremental_vacuum`) runs after version thinning, Start fresh and
+  storage cleanup.
+- **Indexes:** `bad_data_marks(file_id)` and `manual_beat_edits(file_id)`
+  are added (beats are indexed by `UNIQUE(file_id, ts)`, arrhythmia ranges
+  already had one), with the version history and action log indexes
+  `review_versions(path, size, mtime, created_at)`, `review_versions(content_hash)`
+  and `review_actions(path, size, mtime, id)`. A covering index
+  `review_version_payloads(hash, payload_bytes)` lets the space used by
+  versions be summed without reading the payloads (`payload_bytes` comes
+  after the payload in the row).
+- **Enforced relationships.** `ON DELETE CASCADE` from `files` to beats,
+  bad-data marks, arrhythmia ranges, manual beat edits and stored counts, and
+  `PRAGMA foreign_keys=ON` on every connection (set after the upgrade).
+  SQLite cannot change a foreign key in place, so the upgrade rebuilds the
+  four existing tables in one transaction: rows are copied with their ids,
+  the AUTOINCREMENT counters are kept, and rows of a `files` row that no
+  longer exists (which nothing could reach) are left out. Triggers and
+  indexes are made again on the new tables.
 - **Orphaned reviews.** Reviews of earlier on-disk versions of a recording,
   and of recordings no longer on disk, are listed by storage cleanup instead
   of staying forever unnoticed.
 - **Local disk only.** The live database stays in the local data folder; only
-  snapshots go to other locations.
+  snapshots and archives go to other locations.
 
 ### How it improves the app
 
@@ -567,58 +594,115 @@ From a scratch database of 40 recordings × 150,000 beats:
 ## 7. Storage cleanup and expiry
 
 Recordings not opened for a long time can be cleaned up, never silently, and
-always archived first.
+always archived first (`backend/storage.py`).
 
 ### Tracking
 
 - `files.last_opened_at`: set when a recording's saved review is loaded
-  (`GET /files/state`). Today only the frontend's 30-item recent list knows
-  when a file was opened, and `updated_at` changes only on edits.
-- `files.last_exported_at` and `files.exported_revision`: set when a report is
-  written. A recording is "exported since its last change" when
+  (`GET /files/state`), as a best-effort write that never fails or holds up
+  the request.
+- `files.last_exported_at` and `files.exported_revision`: set when a report
+  of the review is written (`POST /files/report`; not for a version's
+  export). A recording is "exported since its last change" when
   `exported_revision == review_revision`.
+- Reviews saved before schema 8 have no `last_opened_at`; for them the last
+  change (`updated_at`, the newest logged action or version) counts.
 
 ### Expiry setting
 
-Settings > Recovery: **Suggest cleanup for recordings not opened in** Off /
-6 / 12 / 24 months.
+Settings > Recovery > Storage cleanup: **Suggest cleaning up recordings not
+opened in** Never / 6 / 12 / 24 months (`cleanup_after_months`, 0 for
+never), and the archive folder.
 
 ### Cleanup candidates
 
-Listed in Settings > Database > **Storage cleanup**, grouped:
+Listed in Settings > Database > **Storage**, grouped. A candidate is one
+recording as a review is kept for it (path, size and modification time),
+with whatever the database keeps for it: its review, versions and log.
 
-1. Reviews of recordings no longer on disk.
-2. Reviews of earlier on-disk versions of a recording.
-3. Recordings not opened within the expiry period.
+1. Recordings no longer on disk.
+2. Earlier versions of a recording saved again on disk since (whose review
+   was not continued).
+3. Recordings not opened within the expiry period (when it is set): the
+   latest of last opened, last changed and newest version is older.
 
-Each row shows: recording, last opened, last changed, size in the database,
-review progress (reviewed / decided / uncertain), number of versions, and
-whether it was exported since its last change.
+Each row shows: recording, its folder, when the file was saved (groups 1
+and 2), last opened, last changed, size in the database (estimated, see
+below), review progress (beats, reviewed, decided, uncertain, bad-data
+ranges, periods), versions and logged changes, and marks for: not written as
+a report since it last changed, pinned versions, and its folder not found.
+
+Rows are ticked by default except recordings not exported since their last
+change (when they hold review work), recordings with pinned versions, and
+recordings whose folder is missing too (a drive that is not connected makes
+every recording on it look missing).
+
+Sizes are estimates: the bundled SQLite has no `dbstat` table. Versions are
+summed from their payload sizes (a payload another recording shares is not
+counted), the log from its contents, and a review as its beats times the
+database's measured bytes per beat (reviews' share of the file over all
+beats, from the stored counts; about 90 bytes).
 
 ### Notice, not a modal
 
-When candidates exist, a small notice appears (Home and the Database tab):
-"12 recordings not opened in 12 months use 2.1 GB — Review". It does not
-interrupt startup.
+When candidates exist, a small notice appears in a corner of Home: "5 saved
+reviews (3 not opened in 12 months, 2 no longer on disk) use about 2.1 GB —
+Review", which opens Settings > Database. It does not interrupt anything.
+Dismissing it hides it until there are more candidates than when it was
+dismissed.
 
 ### Cleaning up
 
-1. The user ticks recordings (recordings not exported since their last
-   change, and recordings with pinned versions, are unticked by default and
-   marked).
-2. A confirmation lists exactly what will be removed and how much space it
-   frees.
-3. A Layer 1 `cleanup` snapshot is taken.
-4. Each recording is **archived**: its review written as an .xlsx report,
-   plus its version history and action log as a compressed file, to an
-   archive folder (a setting; default
-   `~/.physiology_analysis_tools/archive/`).
-5. Its review, versions, actions, summary and channel labels are removed.
-6. Space is reclaimed (`incremental_vacuum`).
+1. The user ticks recordings (All / None per group).
+2. A confirmation lists exactly what will be removed and about how much space
+   it frees.
+3. The backend takes only recordings that are still candidates (one opened
+   since is left alone and reported).
+4. A Layer 1 `cleanup` snapshot is taken. If it cannot be, nothing is
+   removed.
+5. Each recording is **archived**, under its lock, into
+   `<archive folder>/cleanup-<YYYYMMDD-HHMMSS>/` (archive folder: a setting,
+   default `~/.physiology_analysis_tools/archive/`):
+   - `<name>-<file time>.xlsx`: its review as a report, written by the
+     report writer, when it has detected beats;
+   - `<name>-<file time>.review.zip`: `manifest.json` (the recording, its
+     `files` row, channel names, counts), `review.npz` (the review, in the
+     version payload format), `versions.json` with `payloads/<hash>.npz`,
+     and `actions.json`. The zip is read back and checked before it is put
+     in place.
+   A recording that cannot be archived is not removed.
+6. Its review, stored counts, versions (and contents no other version uses),
+   action log, and channel names (when nothing else of that path is left)
+   are removed in one transaction. The in-memory state of a recording
+   imported as it is follows.
+7. Space is reclaimed (`incremental_vacuum`). The result says how many were
+   removed, the space freed, the archive folder, and any that failed.
+
+### Bringing an archive back
 
 An archived recording is brought back by loading its archived report with
-Use report, or by importing the archive file (restoring its version history
-and action log too).
+Use report, or with **Import an archive** (Settings > Database > Storage),
+which restores everything in one transaction:
+
+- its versions and action log, with new ids (an action's reference to a
+  version or to another action follows); ones already there are not added
+  twice, so importing again adds nothing;
+- its review: it becomes the recording's review when the recording has none
+  saved, or else is added to its Version history (reason `archive`), unless
+  it equals a version or the review now;
+- its channel names, where none are set.
+
+The recording is the one archived (the same size and modification time), so
+if the file was saved again since, the review shows as the review of an
+earlier version, as before the cleanup.
+
+### Compacting
+
+Settings > Database > Storage shows the database's size and, estimated, what
+it holds: reviews, version history, activity log, free space inside the file,
+and the size of the snapshots and archive folders. A database not yet
+switched to incremental auto-vacuum (larger than the upgrade switches
+itself) offers **Compact the database**.
 
 ### How it improves the app
 
@@ -643,11 +727,11 @@ A **Recovery** tab in Settings, next to Database:
 | Checkpoints kept (all / daily / weekly) | 24 hours / 30 days / 6 months |
 | Event and manual versions kept for | 90 days |
 | Version history storage budget | 2 GB (0: none), with current usage shown |
-| Suggest cleanup for recordings not opened in | Off |
+| Suggest cleaning up recordings not opened in | Never (6, 12 or 24 months) |
 | Archive folder | `~/.physiology_analysis_tools/archive/` |
 
 The Database tab gains **Back up now**, the snapshot list, and Storage
-cleanup.
+(usage, cleanup, Import an archive, Compact).
 
 ---
 
@@ -702,9 +786,16 @@ report apply and snapshot recover results the version they kept.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/settings/storage` | Usage by part (reviews, versions, actions, snapshots) |
+| GET | `/settings/storage` | Usage by part (reviews, versions, actions, free space, snapshots, archive) |
 | GET | `/settings/storage/cleanup-candidates` | Candidates, grouped |
-| POST | `/settings/storage/cleanup` | Archive and remove the chosen recordings |
+| POST | `/settings/storage/cleanup` | Snapshot, then archive and remove the chosen recordings |
+| POST | `/settings/storage/archive/import` | Bring an archive back |
+| POST | `/settings/storage/compact` | Rewrite the database without its free space (switching it to incremental auto-vacuum) |
+
+`GET /settings/recovery` and `PUT /settings/recovery` also carry
+`cleanup_after_months` and `archive_folder`, and return the archive folder in
+use. `POST /files/report` records the export, `GET /files/state` the
+opening.
 
 ---
 
@@ -722,5 +813,5 @@ report apply and snapshot recover results the version they kept.
 | `state.db` corrupted | Startup integrity check, then the newest good snapshot |
 | Schema upgrade fails | Database snapshot (`upgrade`) |
 | Disk lost | Snapshots in the second location |
-| Old recordings removed by cleanup, needed again | Archived report and archive file, and the `cleanup` snapshot |
+| Old recordings removed by cleanup, needed again | Import the archive (or Use report with the archived report), or the `cleanup` snapshot |
 | App closed or crashed mid-session | Every action is already committed; the `quit` checkpoint marks the point |

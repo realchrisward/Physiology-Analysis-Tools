@@ -75,6 +75,8 @@
     onFilesCleared,
     onFileRemoved,
     onRequestExpand,
+    peek = false,
+    onPeek,
     showImportProgress = true,
   }: {
     // Home shows its own, larger import progress; the sidebar's is for the
@@ -94,7 +96,21 @@
     // Ctrl+K on a collapsed sidebar: the shell expands it so the filter can
     // take the focus.
     onRequestExpand?: () => void
+    // Opened for a moment from the rail: drawn over the page, at full width.
+    peek?: boolean
+    // A click on the rail's empty space asks for that.
+    onPeek?: () => void
   } = $props()
+
+  // Rows, buttons and menus on the rail keep their own clicks.
+  const RAIL_CONTROLS =
+    'button, a, input, select, textarea, [role="button"], [role="menu"], [role="menuitem"], [role="separator"], [role="dialog"]'
+
+  function handleRailClick(event: MouseEvent) {
+    if (!collapsed || !onPeek) return
+    if ((event.target as Element | null)?.closest(RAIL_CONTROLS)) return
+    onPeek()
+  }
 
   // "Opened 5 minutes ago" would go stale on screen, so re-read the clock
   // once a minute.
@@ -484,7 +500,18 @@
   }
 </script>
 
-<aside class="sidebar" class:collapsed data-testid="sidebar" bind:this={asideEl}>
+<!-- A click on the folded rail's empty space opens it (the menu button and
+     Ctrl+K stay the keyboard's ways in). -->
+<!-- svelte-ignore a11y_click_events_have_key_events -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<aside
+  class="sidebar"
+  class:collapsed
+  class:peek
+  data-testid="sidebar"
+  bind:this={asideEl}
+  onclick={handleRailClick}
+>
   <div class="sidebar-import">
     <!-- One Import menu (files, a folder, an FP/FN list) instead of three
          stacked buttons, leaving the room for the filter below. -->
@@ -738,6 +765,27 @@
     background: var(--color-surface);
     border-right: 1px solid var(--color-border);
     overflow: hidden;
+  }
+
+  .sidebar.collapsed {
+    cursor: pointer;
+  }
+
+  /* Opened from the rail: over the page, so nothing beside it moves. */
+  .sidebar.peek {
+    width: var(--sidebar-width);
+    z-index: 55;
+    box-shadow: var(--shadow-lg);
+    animation: sidebar-peek-in 150ms ease-out;
+  }
+
+  @keyframes sidebar-peek-in {
+    from {
+      clip-path: inset(0 100% 0 0);
+    }
+    to {
+      clip-path: inset(0 0 0 0);
+    }
   }
 
   .sidebar-resize-handle {

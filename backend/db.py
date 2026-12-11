@@ -2,6 +2,8 @@ import bisect
 import itertools
 import logging
 import os
+import re
+import shutil
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -37,12 +39,19 @@ CREATE TABLE IF NOT EXISTS files (
     -- was then is in a version, or held nothing worth one. Below
     -- review_revision: changed since (see versions.checkpoint).
     versioned_revision INTEGER NOT NULL DEFAULT 0,
+    -- When the review was last opened (GET /files/state), and last written
+    -- as a report, with the review_revision it had then: storage cleanup
+    -- (backend/storage.py) tells from them what is old and what was
+    -- exported since its last change. ISO, UTC; NULL: not known.
+    last_opened_at TEXT,
+    last_exported_at TEXT,
+    exported_revision INTEGER,
     UNIQUE(path, size, mtime)
 );
 
 CREATE TABLE IF NOT EXISTS beats (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_id INTEGER NOT NULL REFERENCES files(id),
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     ts REAL NOT NULL,
     rr REAL NOT NULL,
     r_amplitude REAL NOT NULL,
@@ -68,7 +77,7 @@ CREATE TABLE IF NOT EXISTS beats (
 -- fresh detection result instead of being lost.
 CREATE TABLE IF NOT EXISTS manual_beat_edits (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_id INTEGER NOT NULL REFERENCES files(id),
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     ts REAL NOT NULL,
     kind TEXT NOT NULL,
     r_amplitude REAL,
@@ -79,7 +88,7 @@ CREATE TABLE IF NOT EXISTS manual_beat_edits (
 -- were recorded.
 CREATE TABLE IF NOT EXISTS bad_data_marks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_id INTEGER NOT NULL REFERENCES files(id),
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     start REAL NOT NULL,
     stop REAL NOT NULL,
     created_at TEXT,
@@ -94,7 +103,7 @@ CREATE TABLE IF NOT EXISTS bad_data_marks (
 -- one); `uncertain` is the reviewer's "not sure" mark.
 CREATE TABLE IF NOT EXISTS arrhythmia_ranges (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_id INTEGER NOT NULL REFERENCES files(id),
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     start REAL NOT NULL,
     stop REAL NOT NULL,
     categories TEXT NOT NULL,
@@ -192,10 +201,34 @@ CREATE TABLE IF NOT EXISTS review_actions (
     undone INTEGER NOT NULL DEFAULT 0
 );
 
+-- A file's summary counts (review_counts), stored so the file lists need not
+-- count every beat of every recording each time. Valid while `revision`
+-- equals files.review_revision, which every change to the review moves.
+CREATE TABLE IF NOT EXISTS file_summaries (
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    beats INTEGER NOT NULL,
+    mean_hr REAL,
+    arrhythmia_beats INTEGER NOT NULL,
+    to_review INTEGER NOT NULL,
+    reviewed INTEGER NOT NULL,
+    decided INTEGER NOT NULL,
+    -- Beats anybody looked at or decided (any review state but unreviewed).
+    touched INTEGER NOT NULL,
+    uncertain INTEGER NOT NULL,
+    bad_data_marks INTEGER NOT NULL,
+    arrhythmia_ranges INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_review_actions_key ON review_actions(path, size, mtime, id);
 CREATE INDEX IF NOT EXISTS idx_review_versions_key ON review_versions(path, size, mtime, created_at);
 CREATE INDEX IF NOT EXISTS idx_review_versions_hash ON review_versions(content_hash);
+-- Sizes of version contents, read without reading the contents themselves
+-- (payload_bytes comes after the payload in the row).
+CREATE INDEX IF NOT EXISTS idx_review_version_payloads_bytes ON review_version_payloads(hash, payload_bytes);
 CREATE INDEX IF NOT EXISTS idx_arrhythmia_ranges_file ON arrhythmia_ranges(file_id);
+CREATE INDEX IF NOT EXISTS idx_bad_data_marks_file ON bad_data_marks(file_id);
+CREATE INDEX IF NOT EXISTS idx_manual_beat_edits_file ON manual_beat_edits(file_id);
 """
 
 
@@ -237,7 +270,7 @@ def default_db_path() -> str:
 # Stored in the database file itself (PRAGMA user_version), so a file that is
 # deleted and recreated (Settings > reset database) is correctly seen as
 # un-initialised again, which a per-path in-process flag would not notice.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 _schema_lock = threading.Lock()
 
 # How long a connection waits on another writer before "database is locked".
@@ -253,6 +286,11 @@ def connect(db_path: str, *, upgrade_snapshot: bool = True) -> sqlite3.Connectio
     conn = sqlite3.connect(db_path, timeout=BUSY_TIMEOUT_SECONDS)
     try:
         conn.row_factory = sqlite3.Row
+        # A new database gives the space of deleted rows back to the disk
+        # (reclaim_space). Only takes effect before the first table, and
+        # before WAL mode is set.
+        if not conn.execute("SELECT EXISTS(SELECT 1 FROM sqlite_master)").fetchone()[0]:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         # WAL lets readers and the one writer run side by side instead of
         # every write locking everyone out. It is stored in the database file,
         # so this is a no-op after the first connection to a file.
@@ -263,6 +301,9 @@ def connect(db_path: str, *, upgrade_snapshot: bool = True) -> sqlite3.Connectio
             conn.execute("PRAGMA synchronous=NORMAL")
         if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
             _init_schema(conn, db_path if upgrade_snapshot else None)
+        # Deleting a files row deletes its review rows (ON DELETE CASCADE).
+        # Set per connection, after the upgrade (which rebuilds tables).
+        conn.execute("PRAGMA foreign_keys=ON")
     except BaseException:
         conn.close()
         raise
@@ -306,6 +347,9 @@ def _init_schema(conn: sqlite3.Connection, snapshot_path: str | None = None) -> 
             ("bad_data_marks", "updated_at", "TEXT"),
             ("files", "review_revision", "INTEGER NOT NULL DEFAULT 0"),
             ("files", "versioned_revision", "INTEGER NOT NULL DEFAULT 0"),
+            ("files", "last_opened_at", "TEXT"),
+            ("files", "last_exported_at", "TEXT"),
+            ("files", "exported_revision", "INTEGER"),
         ):
             existing = {
                 row["name"] for row in conn.execute(f"PRAGMA table_info({table})")
@@ -318,6 +362,9 @@ def _init_schema(conn: sqlite3.Connection, snapshot_path: str | None = None) -> 
                 # Another process upgraded the file between the check and here.
                 if "duplicate column" not in str(e).lower():
                     raise
+        if _rebuild_for_cascade(conn):
+            # The rebuilt tables' indexes.
+            conn.executescript(SCHEMA_SQL)
         conn.executescript(TRIGGERS_SQL)
         # Review backups (schema 5 and before) become event versions.
         from backend import versions
@@ -325,6 +372,123 @@ def _init_schema(conn: sqlite3.Connection, snapshot_path: str | None = None) -> 
         versions.migrate_backups(conn)
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         conn.commit()
+        _convert_auto_vacuum(conn)
+
+
+# The tables whose rows belong to a files row, deleted with it.
+_CASCADE_TABLES = ("beats", "manual_beat_edits", "bad_data_marks", "arrhythmia_ranges")
+
+
+def _table_definition(table: str) -> str:
+    match = re.search(rf"CREATE TABLE IF NOT EXISTS {table} \((.*?)\n\);", SCHEMA_SQL, re.S)
+    if match is None:
+        raise LookupError(table)
+    return match.group(1)
+
+
+def _rebuild_for_cascade(conn: sqlite3.Connection) -> bool:
+    """Schema 8: tables made before their rows were deleted with their files
+    row (ON DELETE CASCADE) are rebuilt with it, in one transaction (SQLite
+    cannot change a foreign key in place). Rows of a files row that no longer
+    exists, which nothing could reach, are left out. Ids and the AUTOINCREMENT
+    counters are kept. Returns whether any table was rebuilt."""
+    stale = [
+        table
+        for table in _CASCADE_TABLES
+        if any(
+            fk["table"] == "files" and str(fk["on_delete"]).upper() != "CASCADE"
+            for fk in conn.execute(f"PRAGMA foreign_key_list({table})")
+        )
+    ]
+    if not stale:
+        return False
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for table in stale:
+            seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table,)).fetchone()
+            conn.execute(f"DROP TABLE IF EXISTS {table}_rebuild")
+            conn.execute(f"CREATE TABLE {table}_rebuild ({_table_definition(table)})")
+            old_columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            columns = ", ".join(
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({table}_rebuild)")
+                if row["name"] in old_columns
+            )
+            conn.execute(
+                f"INSERT INTO {table}_rebuild ({columns}) SELECT {columns} FROM {table} "
+                "WHERE file_id IN (SELECT id FROM files)"
+            )
+            conn.execute(f"DROP TABLE {table}")
+            conn.execute(f"ALTER TABLE {table}_rebuild RENAME TO {table}")
+            if seq is not None:
+                now = conn.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table,)).fetchone()
+                if now is None:
+                    conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", (table, seq[0]))
+                elif now[0] < seq[0]:
+                    conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name=?", (seq[0], table))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return True
+
+
+# Databases up to this size are switched to incremental auto-vacuum during
+# the upgrade (a VACUUM, which rewrites the file and needs as much free disk
+# space again; the schema 8 upgrade with it measured 14 s for 270 MB).
+# Larger ones are switched from Settings > Database > Storage (Compact the
+# database), when the user chooses.
+AUTO_VACUUM_CONVERT_MAX_BYTES = 512 << 20
+
+
+def database_file(conn: sqlite3.Connection) -> str | None:
+    """The main database's file (None: in memory)."""
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main":
+            return row[2] or None
+    return None
+
+
+def compact(conn: sqlite3.Connection) -> None:
+    """Rewrite the database file without its free space (VACUUM), switching
+    it to incremental auto-vacuum on the way, so deleted data gives its space
+    back from then on (reclaim_space). Needs no transaction open, and waits
+    for other connections' writes. Raises sqlite3.Error."""
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+    conn.execute("VACUUM")
+
+
+def _convert_auto_vacuum(conn: sqlite3.Connection) -> None:
+    """Switch a database made before schema 8 to incremental auto-vacuum,
+    when it is small enough to do it now (best effort)."""
+    try:
+        if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 0:
+            return
+        path = database_file(conn)
+        if path is None:
+            return
+        size = os.path.getsize(path)
+        if size > AUTO_VACUUM_CONVERT_MAX_BYTES:
+            return
+        if shutil.disk_usage(os.path.dirname(os.path.abspath(path))).free < 2 * size + (64 << 20):
+            return
+        compact(conn)
+    except (OSError, sqlite3.Error):
+        logging.getLogger(__name__).exception("Could not switch the database to auto-vacuum")
+
+
+def reclaim_space(conn: sqlite3.Connection) -> None:
+    """Give the disk space of deleted rows back (incremental auto-vacuum; a
+    database not switched to it keeps the space for reuse). Best effort, after
+    the caller's commit."""
+    try:
+        if conn.in_transaction:
+            return
+        conn.execute("PRAGMA incremental_vacuum").fetchall()
+    except sqlite3.Error:
+        logging.getLogger(__name__).warning("Could not reclaim free space", exc_info=True)
 
 
 def get_channel_labels(
@@ -437,11 +601,21 @@ def latest_file_row(conn: sqlite3.Connection, path: str) -> sqlite3.Row | None:
     ).fetchone()
 
 
-def review_counts(conn: sqlite3.Connection, file_id: int) -> sqlite3.Row:
-    """Counts over a file's saved beats: beats, mean HR, arrhythmia beats
-    (flagged and not rejected, or confirmed), flagged beats nobody has looked
-    at yet (to review), reviewed flagged beats (a decision, or looked at), and
-    uncertain beats, plus bad-data marks and arrhythmia ranges."""
+_SUMMARY_COLUMNS = (
+    "beats",
+    "mean_hr",
+    "arrhythmia_beats",
+    "to_review",
+    "reviewed",
+    "decided",
+    "touched",
+    "uncertain",
+    "bad_data_marks",
+    "arrhythmia_ranges",
+)
+
+
+def _count_review(conn: sqlite3.Connection, file_id: int) -> sqlite3.Row:
     return conn.execute(
         "SELECT COUNT(*) AS beats, AVG(hr) AS mean_hr, "
         "COALESCE(SUM((any_arrhythmia = 1 AND review_state != 'rejected') "
@@ -449,12 +623,107 @@ def review_counts(conn: sqlite3.Connection, file_id: int) -> sqlite3.Row:
         "COALESCE(SUM(any_arrhythmia = 1 AND review_state = 'unreviewed'), 0) AS to_review, "
         "COALESCE(SUM(review_state IN ('confirmed', 'rejected') "
         "OR (review_state = 'reviewed' AND any_arrhythmia = 1)), 0) AS reviewed, "
+        "COALESCE(SUM(review_state IN ('confirmed', 'rejected')), 0) AS decided, "
+        "COALESCE(SUM(review_state != 'unreviewed'), 0) AS touched, "
         "COALESCE(SUM(uncertain = 1), 0) AS uncertain, "
         "(SELECT COUNT(*) FROM bad_data_marks WHERE file_id = :id) AS bad_data_marks, "
         "(SELECT COUNT(*) FROM arrhythmia_ranges WHERE file_id = :id) AS arrhythmia_ranges "
         "FROM beats WHERE file_id = :id",
         {"id": file_id},
     ).fetchone()
+
+
+def _revision_of(conn: sqlite3.Connection, file_id: int) -> int | None:
+    row = conn.execute("SELECT review_revision FROM files WHERE id=?", (file_id,)).fetchone()
+    return None if row is None else row[0]
+
+
+def review_counts(conn: sqlite3.Connection, file_id: int) -> sqlite3.Row:
+    """Counts over a file's saved beats: beats, mean HR, arrhythmia beats
+    (flagged and not rejected, or confirmed), flagged beats nobody has looked
+    at yet (to review), reviewed flagged beats (a decision, or looked at), and
+    uncertain beats, decided beats (confirmed or rejected), beats in any
+    review state but unreviewed (touched), plus bad-data marks and arrhythmia
+    ranges.
+
+    Read from file_summaries while the review has not changed since they were
+    counted (files.review_revision), else counted and stored there: the file
+    lists then cost one row per recording instead of a pass over its beats."""
+    try:
+        revision = _revision_of(conn, file_id)
+        if revision is not None:
+            stored = conn.execute(
+                "SELECT * FROM file_summaries WHERE file_id=? AND revision=?", (file_id, revision)
+            ).fetchone()
+            if stored is not None:
+                return stored
+    except sqlite3.OperationalError:
+        # No file_summaries table (a database read without upgrading it).
+        revision = None
+    counts = _count_review(conn, file_id)
+    # Stored only if nothing changed the review while it was counted (every
+    # change moves the revision, in the same transaction).
+    if revision is not None and _revision_of(conn, file_id) == revision:
+        _store_counts(conn, file_id, revision, counts)
+    return counts
+
+
+def _store_counts(conn: sqlite3.Connection, file_id: int, revision: int, counts) -> None:
+    write_quietly(
+        conn,
+        f"INSERT INTO file_summaries (file_id, revision, {', '.join(_SUMMARY_COLUMNS)}) "
+        f"VALUES (?, ?, {', '.join('?' for _ in _SUMMARY_COLUMNS)}) "
+        "ON CONFLICT(file_id) DO UPDATE SET revision=excluded.revision, "
+        + ", ".join(f"{c}=excluded.{c}" for c in _SUMMARY_COLUMNS),
+        (file_id, revision, *(counts[c] for c in _SUMMARY_COLUMNS)),
+    )
+
+
+def write_quietly(conn: sqlite3.Connection, sql: str, params=()) -> bool:
+    """A small bookkeeping write (stored counts, when a recording was opened)
+    that must never fail or hold up the request making it: another write
+    going on is not waited for long, and an error is dropped. Commits, unless
+    the caller has a transaction open (then it is part of it). Returns
+    whether it was written."""
+    own = not conn.in_transaction
+    try:
+        if own:
+            conn.execute("PRAGMA busy_timeout=200")
+        conn.execute(sql, params)
+        if own:
+            conn.commit()
+        return True
+    except sqlite3.Error:
+        if own:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+        return False
+    finally:
+        if own:
+            try:
+                conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_SECONDS * 1000}")
+            except sqlite3.Error:
+                pass
+
+
+def mark_opened(conn: sqlite3.Connection, file_id: int) -> None:
+    """The review was opened now (storage cleanup's "last opened")."""
+    write_quietly(conn, "UPDATE files SET last_opened_at=? WHERE id=?", (_utc_now(), file_id))
+
+
+def mark_exported(conn: sqlite3.Connection, file_id: int, revision: int) -> None:
+    """The review, as it was at `revision`, was written as a report now."""
+    write_quietly(
+        conn,
+        "UPDATE files SET last_exported_at=?, exported_revision=? WHERE id=?",
+        (_utc_now(), revision, file_id),
+    )
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def upsert_file(
@@ -997,6 +1266,7 @@ def delete_file_state(conn: sqlite3.Connection, file_id: int) -> None:
     conn.execute("DELETE FROM arrhythmia_ranges WHERE file_id=?", (file_id,))
     conn.execute("DELETE FROM files WHERE id=?", (file_id,))
     conn.commit()
+    reclaim_space(conn)
 
 
 def delete_bad_data_mark(conn: sqlite3.Connection, file_id: int, mark_id: int) -> bool:

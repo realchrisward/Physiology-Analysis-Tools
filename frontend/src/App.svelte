@@ -5,6 +5,7 @@
   import UncertainLeaveDialog from './components/review/UncertainLeaveDialog.svelte'
   import SettingsDialog, { type TabId as SettingsTab } from './components/settings/SettingsDialog.svelte'
   import DatabaseIntegrityNotice from './components/shell/DatabaseIntegrityNotice.svelte'
+  import StorageCleanupNotice from './components/shell/StorageCleanupNotice.svelte'
   import Sidebar from './components/shell/Sidebar.svelte'
   import Icon from './components/shared/Icon.svelte'
   import FlagListImportDialog from './components/flags/FlagListImportDialog.svelte'
@@ -83,6 +84,28 @@
   }
   let sidebarWidth: number = $state(loadSidebarWidth())
 
+  // Opened for a moment from its folded rail (a click on the rail's empty
+  // space): laid over the page rather than beside it, so the graph doesn't
+  // reflow, and folded again by a click anywhere else, by opening a file or
+  // by the menu button.
+  let sidebarPeek: boolean = $state(false)
+  let sidebarPeeking: boolean = $derived(sidebarPeek && sidebarCollapsed)
+  $effect(() => {
+    void view
+    sidebarPeek = false
+  })
+  $effect(() => {
+    if (!sidebarPeeking) return
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target as Element | null
+      // The menu button folds it itself (see toggleSidebar).
+      if (target?.closest('[data-testid="sidebar"], [data-testid="sidebar-toggle-button"]')) return
+      sidebarPeek = false
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => window.removeEventListener('pointerdown', onPointerDown, true)
+  })
+
   // Opening a different file leaves the open beat, so a beat marked "uncertain"
   // but not yet decided has to be dealt with first (see reviewGuard.svelte.ts).
   // Opened at once when nothing is pending, so ordinary opening keeps its timing.
@@ -105,6 +128,7 @@
 
   function openReview(row: ReviewSelection) {
     if (selectedFile && selectedFile.path !== row.path) leaveRecording(selectedFile.path)
+    sidebarPeek = false
     selectedFile = row
     shownFile = row
     reviewNavigation.seq += 1
@@ -163,6 +187,11 @@
   })
 
   function toggleSidebar() {
+    // Opened from the rail, it looks open: the menu button folds it back.
+    if (sidebarPeeking) {
+      sidebarPeek = false
+      return
+    }
     setSidebarCollapsed(!sidebarCollapsed)
   }
 
@@ -220,7 +249,7 @@
       data-testid="sidebar-toggle-button"
       onclick={toggleSidebar}
       aria-label="Toggle sidebar"
-      aria-pressed={sidebarCollapsed}
+      aria-pressed={sidebarCollapsed && !sidebarPeeking}
     >
       <Icon name="menu" />
     </button>
@@ -261,7 +290,9 @@
   </header>
 
   <Sidebar
-    collapsed={sidebarCollapsed}
+    collapsed={sidebarCollapsed && !sidebarPeeking}
+    peek={sidebarPeeking}
+    onPeek={() => (sidebarPeek = true)}
     activePath={selectedFile?.path ?? null}
     onReview={handleReview}
     onResize={handleSidebarResize}
@@ -274,6 +305,12 @@
   <main class="main-content">
     {#if view === 'import'}
       <ImportScreen />
+      <StorageCleanupNotice
+        onReview={() => {
+          settingsTab = 'database'
+          settingsOpen = true
+        }}
+      />
     {:else if view === 'review' && selectedFile && shownFile}
       <!-- Keyed on path: the sidebar is reachable (and its files clickable)
            from inside Review now, not just the Welcome screen, so switching

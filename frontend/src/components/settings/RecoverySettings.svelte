@@ -27,7 +27,13 @@
     checkpoint_weekly_days: 182,
     version_event_days: 90,
     version_budget_mb: 2048,
+    cleanup_after_months: 0,
+    archive_folder: null,
   })
+  // The archive folder in use (the default one when none is chosen).
+  let archiveDir: string | null = $state(null)
+  let archiveInput = $state('')
+  const CLEANUP_MONTHS = [0, 6, 12, 24]
   // The last values the backend accepted, to go back to after a refusal.
   let saved: RecoverySettings | null = $state(null)
   let secondInput = $state('')
@@ -80,6 +86,8 @@
       settings = { ...result.settings }
       saved = { ...result.settings }
       secondInput = result.settings.second_location ?? ''
+      archiveInput = result.settings.archive_folder ?? ''
+      archiveDir = result.archive_dir ?? null
       loadState = 'loaded'
     })()
     return () => clearTimeout(savedTimer)
@@ -95,12 +103,15 @@
       if (saved) {
         settings = { ...saved }
         secondInput = saved.second_location ?? ''
+        archiveInput = saved.archive_folder ?? ''
       }
       return
     }
     settings = { ...result.settings }
     saved = { ...result.settings }
     secondInput = result.settings.second_location ?? ''
+    archiveInput = result.settings.archive_folder ?? ''
+    archiveDir = result.archive_dir ?? null
     savedNote = true
     clearTimeout(savedTimer)
     savedTimer = setTimeout(() => (savedNote = false), 2000)
@@ -123,6 +134,19 @@
 
   function saveSecond(path: string | null) {
     void save({ ...settings, second_location: path && path.trim() ? path.trim() : null })
+  }
+
+  function saveArchive(path: string | null) {
+    void save({ ...settings, archive_folder: path && path.trim() ? path.trim() : null })
+  }
+
+  async function chooseArchive() {
+    const picked = await window.api?.pickDirectory?.()
+    if (picked) saveArchive(picked)
+  }
+
+  function monthsText(months: number): string {
+    return months === 0 ? 'Never' : `${months} months`
   }
 
   async function chooseSecond() {
@@ -237,6 +261,41 @@
         <button type="button" class="btn" disabled={saving} data-testid="recovery-second-clear"
           onclick={() => saveSecond(null)}>
           Stop copying
+        </button>
+      {/if}
+    </div>
+  </fieldset>
+
+  <fieldset data-testid="recovery-cleanup-settings">
+    <legend>Storage cleanup</legend>
+    <div class="numbers">
+      <label for="recovery-cleanup-months">Suggest cleaning up recordings not opened in</label>
+      <select id="recovery-cleanup-months" bind:value={settings.cleanup_after_months} disabled={saving}
+        data-testid="recovery-cleanup-months"
+        onchange={() => void save({ ...settings, cleanup_after_months: Number(settings.cleanup_after_months) })}>
+        {#each CLEANUP_MONTHS.includes(settings.cleanup_after_months) ? CLEANUP_MONTHS : [...CLEANUP_MONTHS, settings.cleanup_after_months] as months (months)}
+          <option value={months}>{monthsText(months)}</option>
+        {/each}
+      </select>
+    </div>
+    <p class="note">
+      Recordings no longer on disk, and reviews of recordings saved again on disk since, are always listed under
+      Storage in Settings › Database. Nothing is removed until you choose it there, and each recording is archived
+      first, to this folder:
+    </p>
+    <div class="second-row">
+      <input type="text" class="second-input" placeholder={archiveDir ?? 'The default folder'} bind:value={archiveInput}
+        disabled={saving} aria-label="Archive folder" data-testid="recovery-archive-input"
+        onchange={() => saveArchive(archiveInput)} />
+      {#if window.api?.pickDirectory}
+        <button type="button" class="btn" disabled={saving} data-testid="recovery-archive-choose" onclick={chooseArchive}>
+          <Icon name="folder" size={14} /> Choose…
+        </button>
+      {/if}
+      {#if settings.archive_folder}
+        <button type="button" class="btn" disabled={saving} data-testid="recovery-archive-default"
+          onclick={() => saveArchive(null)}>
+          Use the default
         </button>
       {/if}
     </div>

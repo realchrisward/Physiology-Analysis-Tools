@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('api', {
   pickFlagList: () => ipcRenderer.invoke('pick-flag-list'),
   pickDirectory: () => ipcRenderer.invoke('pick-directory'),
   pickReport: (defaultDir) => ipcRenderer.invoke('pick-report', defaultDir),
+  pickArchive: (defaultDir) => ipcRenderer.invoke('pick-archive', defaultDir),
   // The on-disk path of a file dropped onto the window (File.path no longer
   // exists with context isolation). '' for files that aren't on disk.
   getPathForFile: (file) => webUtils.getPathForFile(file),

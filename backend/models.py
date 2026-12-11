@@ -770,11 +770,17 @@ class RecoverySettingsModel(BaseModel):
     checkpoint_weekly_days: int = 182
     version_event_days: int = 90
     version_budget_mb: int = 2048
+    # Storage cleanup: suggest recordings not opened for this many months
+    # (0: never); where they are archived (None: the default folder).
+    cleanup_after_months: int = 0
+    archive_folder: str | None = None
 
 
 class RecoverySettingsResult(BaseModel):
     status: str
     settings: RecoverySettingsModel | None = None
+    # The archive folder in use (the default when none is chosen).
+    archive_dir: str | None = None
     error: str | None = None
 
 
@@ -1142,3 +1148,118 @@ class ReportCandidatesResult(BaseModel):
     status: str
     error: str | None = None
     paths: list[str] = []
+
+
+# ---------------------------------------------------------------------------
+# Storage cleanup (backend/storage.py)
+# ---------------------------------------------------------------------------
+
+
+class StorageUsageResult(BaseModel):
+    status: str
+    # The database file with its WAL, and what in it (estimated: reviews are
+    # what the rest leaves).
+    database_bytes: int = 0
+    reviews_bytes: int = 0
+    versions_bytes: int = 0
+    actions_bytes: int = 0
+    # Space inside the file that deleted data left, reused before it grows.
+    free_bytes: int = 0
+    # Whether deleted data gives its space back by itself (incremental
+    # auto-vacuum); if not, Compact does it once and switches it on.
+    auto_vacuum: bool = False
+    snapshots_bytes: int = 0
+    archive_bytes: int = 0
+    archive_dir: str | None = None
+    error: str | None = None
+
+
+class StorageKey(BaseModel):
+    """A recording as a review is kept for it: its path, and its size and
+    modification time on disk when the review was made."""
+
+    path: str
+    size: int
+    mtime: float
+
+
+class CleanupCandidate(StorageKey):
+    # missing: the recording is no longer on disk; earlier: the recording
+    # was saved again on disk since (this review is of an earlier version);
+    # old: not opened within the cleanup period.
+    group: str
+    # missing: its folder is gone too (a drive not connected, a folder
+    # moved): not suggested.
+    folder_missing: bool = False
+    # A review is saved (not only versions or a log).
+    has_review: bool = False
+    last_opened_at: str | None = None
+    last_changed_at: str | None = None
+    last_exported_at: str | None = None
+    # The review holds work that was not written as a report since it last
+    # changed.
+    unexported: bool = False
+    # In the database (estimated): its review, versions and log.
+    bytes: int = 0
+    beats: int = 0
+    reviewed: int = 0
+    decided: int = 0
+    uncertain: int = 0
+    bad_data_marks: int = 0
+    arrhythmia_ranges: int = 0
+    versions: int = 0
+    pinned: int = 0
+    actions: int = 0
+    # Ticked by default (not unexported, pinned or in a missing folder).
+    suggested: bool = True
+
+
+class CleanupCandidatesResult(BaseModel):
+    status: str
+    cleanup_after_months: int = 0
+    candidates: list[CleanupCandidate] = []
+    error: str | None = None
+
+
+class CleanupRequest(BaseModel):
+    items: list[StorageKey]
+
+
+class CleanupFailure(BaseModel):
+    path: str
+    error: str
+
+
+class CleanupResult(BaseModel):
+    status: str
+    removed: int = 0
+    # The folder this cleanup's archives went to.
+    archive_dir: str | None = None
+    snapshot: SnapshotInfo | None = None
+    failed: list[CleanupFailure] = []
+    # How much smaller the database file became.
+    freed_bytes: int = 0
+    error: str | None = None
+
+
+class ArchiveImportRequest(BaseModel):
+    # A .review.zip written by storage cleanup.
+    path: str
+
+
+class ArchiveImportResult(BaseModel):
+    status: str
+    recording: StorageKey | None = None
+    # The review became the recording's review again (it had none), or was
+    # added to its version history (`version`).
+    review_restored: bool = False
+    version: ReviewVersionInfo | None = None
+    versions: int = 0
+    actions: int = 0
+    error: str | None = None
+
+
+class CompactResult(BaseModel):
+    status: str
+    freed_bytes: int = 0
+    error: str | None = None

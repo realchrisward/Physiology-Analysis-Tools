@@ -16,6 +16,7 @@
   import Icon from '../shared/Icon.svelte'
   import AboutSection from './AboutSection.svelte'
   import DatabaseSnapshots from './DatabaseSnapshots.svelte'
+  import StorageCleanup from './StorageCleanup.svelte'
   import RecoverySettings from './RecoverySettings.svelte'
   import DetectionSettingsFields from './DetectionSettingsFields.svelte'
   import TimeFormatChoice from './TimeFormatChoice.svelte'
@@ -474,6 +475,8 @@
           </fieldset>
 
           <DatabaseSnapshots />
+
+          <StorageCleanup />
 
           <fieldset class="danger-zone">
             <legend>Danger zone</legend>

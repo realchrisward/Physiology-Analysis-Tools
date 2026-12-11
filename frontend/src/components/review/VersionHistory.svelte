@@ -124,6 +124,8 @@
         return 'Before the review of an earlier version of the file was continued'
       case 'snapshot':
         return 'Recovered from a database snapshot'
+      case 'archive':
+        return 'Brought back from a storage cleanup archive'
       case 'leave':
         return 'Saved when you opened another recording'
       case 'quit':

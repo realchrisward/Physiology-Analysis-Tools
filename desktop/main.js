@@ -241,6 +241,18 @@ async function startApp() {
       })
       return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0]
     })
+    // A storage cleanup archive (.review.zip) to bring back.
+    ipcMain.handle('pick-archive', async (event, defaultDir) => {
+      const result = await showOpenDialog(event, {
+        properties: ['openFile'],
+        defaultPath: typeof defaultDir === 'string' && defaultDir ? defaultDir : undefined,
+        filters: [
+          { name: 'Review archives', extensions: ['zip'] },
+          { name: 'All files', extensions: ['*'] },
+        ],
+      })
+      return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0]
+    })
     // The FP/FN list import: one CSV of animal IDs + timestamps.
     ipcMain.handle('pick-flag-list', async (event) => {
       const result = await showOpenDialog(event, {

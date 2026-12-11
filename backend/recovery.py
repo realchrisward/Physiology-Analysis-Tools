@@ -121,8 +121,10 @@ def _settings_model(settings: snapshots.RecoverySettings) -> RecoverySettingsMod
 
 @router.get("/settings/recovery", response_model=RecoverySettingsResult)
 def get_recovery_settings(request: Request) -> RecoverySettingsResult:
+    db_path = request.app.state.db_path
+    settings = snapshots.load_settings(db_path)
     return RecoverySettingsResult(
-        status="ok", settings=_settings_model(snapshots.load_settings(request.app.state.db_path))
+        status="ok", settings=_settings_model(settings), archive_dir=snapshots.archive_dir(db_path, settings)
     )
 
 
@@ -136,6 +138,7 @@ _LIMIT_TEXT = {
     "checkpoint_weekly_days": "Keep one checkpoint a week for {low} to {high} days.",
     "version_event_days": "Keep other versions for {low} to {high} days.",
     "version_budget_mb": "The version history budget must be {low} to {high} MB (0: no budget).",
+    "cleanup_after_months": "Suggest cleanup after {low} to {high} months (0: never).",
 }
 
 
@@ -168,13 +171,23 @@ def put_recovery_settings(payload: RecoverySettingsModel, request: Request) -> R
                 error="Choose a folder outside the app's own data folder: a second copy there "
                 "would be lost with the first.",
             )
-    settings = snapshots.normalize_settings({**payload.model_dump(), "second_location": second})
+    archive = (payload.archive_folder or "").strip() or None
+    if archive is not None:
+        if not os.path.isdir(archive):
+            return RecoverySettingsResult(status="error", error=f"The folder does not exist: {archive}")
+        if not os.access(archive, os.W_OK):
+            return RecoverySettingsResult(status="error", error=f"The folder cannot be written to: {archive}")
+    settings = snapshots.normalize_settings(
+        {**payload.model_dump(), "second_location": second, "archive_folder": archive}
+    )
     try:
         snapshots.save_settings(db_path, settings)
     except OSError as e:
         return RecoverySettingsResult(status="error", error=f"Could not save the settings: {e}")
     maintain_later(db_path)
-    return RecoverySettingsResult(status="ok", settings=_settings_model(settings))
+    return RecoverySettingsResult(
+        status="ok", settings=_settings_model(settings), archive_dir=snapshots.archive_dir(db_path, settings)
+    )
 
 
 # ---------------------------------------------------------------------------

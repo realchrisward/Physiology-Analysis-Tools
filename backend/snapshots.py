@@ -113,6 +113,11 @@ class RecoverySettings:
     version_event_days: int = 90
     # Above this size (MB) the app offers to thin checkpoints (0: no limit).
     version_budget_mb: int = 2048
+    # Storage cleanup (backend/storage.py): suggest removing recordings not
+    # opened for this many months (0: never), archived first to this folder
+    # (None: the "archive" folder next to the database).
+    cleanup_after_months: int = 0
+    archive_folder: str | None = None
 
 
 LIMITS = {
@@ -125,6 +130,7 @@ LIMITS = {
     "checkpoint_weekly_days": (1, 3650),
     "version_event_days": (1, 3650),
     "version_budget_mb": (0, 1_000_000),
+    "cleanup_after_months": (0, 120),
 }
 
 
@@ -134,6 +140,13 @@ def data_dir(db_path: str) -> str:
 
 def snapshot_dir(db_path: str) -> str:
     return os.path.join(data_dir(db_path), DIR_NAME)
+
+
+def archive_dir(db_path: str, settings: "RecoverySettings | None" = None) -> str:
+    """Where storage cleanup archives recordings: the chosen folder, or the
+    "archive" folder next to the database."""
+    settings = settings or load_settings(db_path)
+    return settings.archive_folder or os.path.join(data_dir(db_path), "archive")
 
 
 def _clamp(name: str, value, default: int) -> int:
@@ -149,12 +162,14 @@ def normalize_settings(raw: dict) -> RecoverySettings:
     """Settings from `raw`, unknown keys ignored and numbers kept in range."""
     defaults = RecoverySettings()
     second = raw.get("second_location")
+    archive = raw.get("archive_folder")
     numbers = {
         name: _clamp(name, raw.get(name), getattr(defaults, name)) for name in LIMITS
     }
     return RecoverySettings(
         daily_enabled=bool(raw.get("daily_enabled", defaults.daily_enabled)),
         second_location=second.strip() if isinstance(second, str) and second.strip() else None,
+        archive_folder=archive.strip() if isinstance(archive, str) and archive.strip() else None,
         **numbers,
     )
 

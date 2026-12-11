@@ -22,6 +22,7 @@ from backend.reports import router as reports_router
 from backend.settings import router as settings_router
 from backend.version_routes import router as version_router
 from backend.action_routes import router as action_router
+from backend.storage import router as storage_router
 from backend.windowing import router as windowing_router
 
 # Origins the Electron renderer loads from: the Vite dev server, and "null"
@@ -148,6 +149,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     app.include_router(recovery_router)
     app.include_router(version_router)
     app.include_router(action_router)
+    app.include_router(storage_router)
 
     return app
 

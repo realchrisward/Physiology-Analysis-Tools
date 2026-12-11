@@ -135,11 +135,102 @@ export interface RecoverySettings {
   checkpoint_weekly_days: number
   version_event_days: number
   version_budget_mb: number
+  // Storage cleanup: suggest recordings not opened for this many months (0:
+  // never); the folder they are archived to (null: the default one).
+  cleanup_after_months: number
+  archive_folder: string | null
 }
 
 export interface RecoverySettingsResult {
   status: string
   settings?: RecoverySettings | null
+  // The archive folder in use (the default when none is chosen).
+  archive_dir?: string | null
+  error: string | null
+}
+
+// Storage cleanup (backend/storage.py).
+export interface StorageUsageResult {
+  status: string
+  // The database file and, in it (estimated), reviews, version history, the
+  // action log and free space; whether deleted data gives its space back by
+  // itself (otherwise Compact does it once).
+  database_bytes: number
+  reviews_bytes: number
+  versions_bytes: number
+  actions_bytes: number
+  free_bytes: number
+  auto_vacuum: boolean
+  snapshots_bytes: number
+  archive_bytes: number
+  archive_dir: string | null
+  error: string | null
+}
+
+// A recording as a review is kept for it: path, and size and modification
+// time on disk when the review was made.
+export interface StorageKey {
+  path: string
+  size: number
+  mtime: number
+}
+
+// missing: no longer on disk; earlier: the recording was saved again on disk
+// since; old: not opened within the cleanup period.
+export type CleanupGroup = 'missing' | 'earlier' | 'old'
+
+export interface CleanupCandidate extends StorageKey {
+  group: CleanupGroup
+  folder_missing: boolean
+  has_review: boolean
+  last_opened_at: string | null
+  last_changed_at: string | null
+  last_exported_at: string | null
+  unexported: boolean
+  bytes: number
+  beats: number
+  reviewed: number
+  decided: number
+  uncertain: number
+  bad_data_marks: number
+  arrhythmia_ranges: number
+  versions: number
+  pinned: number
+  actions: number
+  // Ticked by default.
+  suggested: boolean
+}
+
+export interface CleanupCandidatesResult {
+  status: string
+  cleanup_after_months: number
+  candidates: CleanupCandidate[]
+  error: string | null
+}
+
+export interface CleanupResult {
+  status: string
+  removed: number
+  archive_dir: string | null
+  snapshot: SnapshotInfo | null
+  failed: { path: string; error: string }[]
+  freed_bytes: number
+  error: string | null
+}
+
+export interface ArchiveImportResult {
+  status: string
+  recording: StorageKey | null
+  review_restored: boolean
+  version: ReviewVersionInfo | null
+  versions: number
+  actions: number
+  error: string | null
+}
+
+export interface CompactResult {
+  status: string
+  freed_bytes: number
   error: string | null
 }
 
@@ -397,7 +488,8 @@ export interface ArrhythmiaRangeDeleteResult {
 // over it), 'redetect' (beats were detected again and some reviewed beats
 // were not found), 'channel' (another channel's review replaced it), 'fresh'
 // (Start fresh), 'earlier' (the review of an earlier version of the file was
-// continued instead), 'snapshot' (recovered from a database snapshot).
+// continued instead), 'snapshot' (recovered from a database snapshot),
+// 'archive' (brought back from a storage cleanup archive).
 // Checkpoints (saved automatically while it changed): 'checkpoint', 'leave'
 // (another recording was opened), 'quit' (the app was closed). Saved on
 // request: 'manual' (Save a version), 'rebuilt' (the review as it was at a
@@ -410,6 +502,7 @@ export type ReviewVersionReason =
   | 'fresh'
   | 'earlier'
   | 'snapshot'
+  | 'archive'
   | 'checkpoint'
   | 'leave'
   | 'quit'

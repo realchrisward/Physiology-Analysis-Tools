@@ -153,6 +153,8 @@ def get_file_state(path: str, request: Request) -> FileStateResult:
                 ),
             )
 
+        db.mark_opened(conn, row["id"])
+
         # The cache restore below replaces beat_cache[path] with what SQLite
         # held when it was read, so the read and the swap must be one step
         # under the path's lock (an edit landing in between would be undone).
@@ -316,10 +318,7 @@ def _previous_version(conn, row) -> PreviousVersionInfo | None:
     if row is None:
         return None
     counts = db.review_counts(conn, row["id"])
-    decided = conn.execute(
-        "SELECT COUNT(*) FROM beats WHERE file_id=? AND review_state IN ('confirmed', 'rejected')",
-        (row["id"],),
-    ).fetchone()[0]
+    decided = counts["decided"]
     reviewed = conn.execute(
         "SELECT COUNT(*) FROM beats WHERE file_id=? AND review_state != 'unreviewed'",
         (row["id"],),
@@ -1662,7 +1661,10 @@ def generate_report(payload: ReportRequest, request: Request) -> ReportResult:
                 status="error",
                 error="No persisted data for this file — run POST /files/beats first",
             )
-        return write_report(request, payload.path, imported, conn, file_row, payload.output_path)
+        result = write_report(request, payload.path, imported, conn, file_row, payload.output_path)
+        if result.status == "ok":
+            db.mark_exported(conn, file_row["id"], file_row["review_revision"])
+        return result
     except Exception as e:
         return ReportResult(status="error", error=str(e))
     finally:
