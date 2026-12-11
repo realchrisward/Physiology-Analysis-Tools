@@ -85,6 +85,7 @@
     isReportKept,
     keepReport,
     refreshReportNavigation,
+    refreshReportSummary,
     replaceWithReport,
     restoreLinkedReport,
     suggestReport,
@@ -566,6 +567,67 @@
   // The request only stands while that report is being compared with.
   $effect(() => {
     if (reportSession.status !== 'ready') useAsReviewRequested = false
+  })
+
+  // The report popup, opened from the status line's Report: loads a report,
+  // or shows the one being compared with. Floats under that part of the line.
+  const REPORT_POPUP_WIDTH_PX = 420
+  let reportPopupOpen: boolean = $state(false)
+  let reportPopupPos = $state({ top: 0, left: 0 })
+  let reportSegEl: HTMLButtonElement | undefined = $state()
+  let reportPopupEl: HTMLDivElement | undefined = $state()
+
+  function toggleReportPopup() {
+    if (reportPopupOpen) {
+      reportPopupOpen = false
+      return
+    }
+    const rect = reportSegEl?.getBoundingClientRect()
+    if (rect) {
+      const left = Math.min(rect.left, window.innerWidth - 8 - REPORT_POPUP_WIDTH_PX)
+      reportPopupPos = { top: rect.bottom + 6, left: Math.max(8, left) }
+    }
+    reportPopupOpen = true
+    void refreshReportSummary(path)
+  }
+
+  function closeReportPopup(refocus = false) {
+    if (!reportPopupOpen) return
+    reportPopupOpen = false
+    if (refocus) reportSegEl?.focus()
+  }
+
+  // The dialog asking what a report is for (or replacing the review with
+  // it) takes over from the popup.
+  $effect(() => {
+    if (reportDialogOpen) untrack(() => closeReportPopup())
+  })
+
+  // A click outside it, Escape or a resized window closes the popup.
+  $effect(() => {
+    if (!reportPopupOpen) return
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target as Node | null
+      if (target && (reportPopupEl?.contains(target) || reportSegEl?.contains(target))) return
+      closeReportPopup()
+    }
+    function onKeydown(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      closeReportPopup(true)
+    }
+    function onResize() {
+      closeReportPopup()
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKeydown, true)
+    window.addEventListener('resize', onResize)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKeydown, true)
+      window.removeEventListener('resize', onResize)
+    }
   })
 
   function handleReportCompare() {
@@ -2050,9 +2112,15 @@
       <button
         type="button"
         class="status-seg"
+        class:status-seg-open={reportPopupOpen}
         data-testid="status-report"
-        title="A report to compare with your review"
-        onclick={() => openDataSection('report')}
+        title={reportSession.status === 'ready'
+          ? 'The report you are comparing with: its details'
+          : 'Load a report to compare with your review'}
+        aria-haspopup="dialog"
+        aria-expanded={reportPopupOpen}
+        bind:this={reportSegEl}
+        onclick={toggleReportPopup}
       >
         <span class="status-seg-label">Report</span>
         <span class="status-seg-text">{reportSummary}</span>
@@ -2106,6 +2174,68 @@
       </button>
     </div>
   </div>
+
+  {#if reportPopupOpen}
+    <div
+      class="report-popup"
+      role="dialog"
+      aria-label="Report"
+      data-testid="report-popup"
+      style:top={`${reportPopupPos.top}px`}
+      style:left={`${reportPopupPos.left}px`}
+      style:width={`${REPORT_POPUP_WIDTH_PX}px`}
+      style:max-height={`calc(100vh - ${reportPopupPos.top + 16}px)`}
+      bind:this={reportPopupEl}
+    >
+      <div class="report-popup-head">
+        <h3 class="report-popup-title">Report</h3>
+        <button
+          type="button"
+          class="icon-btn"
+          data-testid="report-popup-close"
+          aria-label="Close"
+          title="Close (Esc)"
+          onclick={() => closeReportPopup(true)}
+        >
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      {#if reportSession.status === 'idle'}
+        <p class="report-popup-note">
+          Load an .xlsx report with per-beat labels to compare with your review, or to use as your review. You can
+          also drop an .xlsx file anywhere on this screen.
+        </p>
+        {#if suggestedReport}
+          {@const candidate = suggestedReport}
+          <div class="report-popup-found" data-testid="report-popup-suggestion">
+            <Icon name="file-text" size={14} />
+            <span>Found for this recording: <strong title={candidate}>{fileNameOf(candidate)}</strong></span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              data-testid="report-popup-suggestion-load"
+              onclick={() => void attachReport(path, candidate, { ask: true })}
+            >
+              Load
+            </button>
+          </div>
+        {/if}
+      {/if}
+      <ReportControl
+        {path}
+        expanded
+        onUseAsReview={() => {
+          closeReportPopup()
+          useAsReviewRequested = true
+        }}
+      />
+      {#if reportSession.status === 'idle'}
+        <p class="report-popup-note">
+          To save your own review as a report, use <em>Generate report</em> (top right).
+        </p>
+      {/if}
+    </div>
+  {/if}
 
   {#if nameMismatch}
     <div class="banner report-strip report-strip-warn" data-testid="report-name-mismatch" role="status">
@@ -3199,6 +3329,60 @@
     align-items: center;
     min-width: 0;
     overflow: hidden;
+  }
+
+  .status-seg.status-seg-open {
+    background: var(--color-surface-hover);
+  }
+
+  .report-popup {
+    position: fixed;
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    max-width: calc(100vw - 16px);
+    overflow-y: auto;
+    padding: var(--space-3) var(--space-4) var(--space-4);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    background: var(--color-surface-raised);
+    box-shadow: var(--shadow-lg);
+  }
+
+  .report-popup-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .report-popup-title {
+    margin: 0;
+    font-size: var(--font-size-md, 1rem);
+  }
+
+  .report-popup-note {
+    margin: 0;
+    color: var(--color-text-muted);
+    font-size: var(--font-size-sm);
+  }
+
+  .report-popup-found {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    font-size: var(--font-size-sm);
+  }
+
+  .report-popup-found span {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .status-seg {

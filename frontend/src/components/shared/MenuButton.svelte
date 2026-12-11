@@ -204,6 +204,9 @@
     display: flex;
     flex-direction: column;
     min-width: 180px;
+    max-width: min(360px, calc(100vw - 16px));
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: var(--space-1);
     border: 1px solid var(--color-border);
     border-radius: var(--radius-md);
@@ -260,5 +263,11 @@
 
   .menu-item.checked {
     font-weight: 600;
+  }
+
+  .menu-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

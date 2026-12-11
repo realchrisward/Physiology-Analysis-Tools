@@ -5,7 +5,6 @@
   import UncertainLeaveDialog from './components/review/UncertainLeaveDialog.svelte'
   import SettingsDialog from './components/settings/SettingsDialog.svelte'
   import Sidebar from './components/shell/Sidebar.svelte'
-  import AboutDialog from './components/shell/AboutDialog.svelte'
   import Icon from './components/shared/Icon.svelte'
   import FlagListImportDialog from './components/flags/FlagListImportDialog.svelte'
   import { themeState } from './lib/stores/theme.svelte'
@@ -67,7 +66,6 @@
   // `selectedFile` would throw.
   let shownFile: ReviewSelection | null = $state(null)
   let settingsOpen: boolean = $state(false)
-  let aboutOpen: boolean = $state(false)
   let sidebarCollapsedIn: Record<View, boolean> = $state(loadSidebarCollapsed())
   let sidebarCollapsed: boolean = $derived(sidebarCollapsedIn[view])
 
@@ -228,6 +226,21 @@
         <span class="breadcrumb-current" data-testid="breadcrumb-current">{fileNameOf(selectedFile.path)}</span>
       </nav>
     {/if}
+
+    <!-- App-wide, so at the top bar's right end on every screen: Settings
+         (About is one of its tabs). -->
+    <span class="topbar-spacer"></span>
+    <button
+      type="button"
+      class="icon-btn topbar-settings"
+      class:active={settingsOpen}
+      data-testid="settings-button"
+      title="Settings"
+      aria-label="Settings"
+      onclick={() => (settingsOpen = true)}
+    >
+      <Icon name="settings" size={18} />
+    </button>
   </header>
 
   <Sidebar
@@ -237,8 +250,6 @@
     onResize={handleSidebarResize}
     onFilesCleared={handleFilesCleared}
     onFileRemoved={handleFileRemoved}
-    onSettingsOpen={() => (settingsOpen = true)}
-    onAboutOpen={() => (aboutOpen = true)}
     onRequestExpand={() => setSidebarCollapsed(false)}
     showImportProgress={view !== 'import'}
   />
@@ -274,10 +285,6 @@
 
   {#if settingsOpen}
     <SettingsDialog onClose={() => (settingsOpen = false)} />
-  {/if}
-
-  {#if aboutOpen}
-    <AboutDialog onClose={() => (aboutOpen = false)} />
   {/if}
 
   {#if flagImportDialog.open}

@@ -62,6 +62,7 @@
   import MenuButton, { type MenuItem } from '../shared/MenuButton.svelte'
   import SearchField from '../shared/SearchField.svelte'
   import SortFilterPanel from '../shared/SortFilterPanel.svelte'
+  import FileHoverCard from './FileHoverCard.svelte'
   import SidebarProjectTree from './SidebarProjectTree.svelte'
   import SidebarRowStatus from './SidebarRowStatus.svelte'
   import SidebarStatusDot from './SidebarStatusDot.svelte'
@@ -73,8 +74,6 @@
     onResize,
     onFilesCleared,
     onFileRemoved,
-    onSettingsOpen,
-    onAboutOpen,
     onRequestExpand,
     showImportProgress = true,
   }: {
@@ -92,12 +91,6 @@
     // Removing the file that is currently open leaves the same problem, so
     // the shell is told which one went.
     onFileRemoved?: (path: string) => void
-    // Settings/About used to be standalone icon buttons in the topbar; they
-    // live in this sidebar footer now (see the redesign that removed the
-    // topbar's menu-like buttons), but the dialogs themselves are still
-    // owned and rendered by App.svelte, so this just reports the click.
-    onSettingsOpen?: () => void
-    onAboutOpen?: () => void
     // Ctrl+K on a collapsed sidebar: the shell expands it so the filter can
     // take the focus.
     onRequestExpand?: () => void
@@ -136,6 +129,68 @@
   }
 
   let asideEl: HTMLElement | undefined = $state()
+
+  // ---- A file's details on hover ----------------------------------------------
+  // Resting the pointer on a file row for a moment shows its details beside
+  // the sidebar (FileHoverCard). Once one shows, moving to another row swaps
+  // it over straight away. A press, a scroll or leaving the window hides it.
+  const HOVER_CARD_DELAY_MS = 450
+  const HOVER_CARD_GRACE_MS = 120
+  let hoverCard: { path: string; note: string | null; top: number; left: number } | null = $state(null)
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined
+
+  function clearHoverTimer() {
+    if (hoverTimer !== undefined) {
+      clearTimeout(hoverTimer)
+      hoverTimer = undefined
+    }
+  }
+
+  function hideHoverCard() {
+    clearHoverTimer()
+    hoverCard = null
+  }
+
+  function handleRowHover(path: string | null, rowEl?: HTMLElement, note: string | null = null) {
+    clearHoverTimer()
+    if (path === null || !rowEl) {
+      // A moment's grace, so going straight on to the next row keeps a card up.
+      hoverTimer = setTimeout(() => {
+        hoverTimer = undefined
+        hoverCard = null
+      }, HOVER_CARD_GRACE_MS)
+      return
+    }
+    const show = () => {
+      hoverTimer = undefined
+      if (!rowEl.isConnected) return
+      const rect = rowEl.getBoundingClientRect()
+      const side = asideEl?.getBoundingClientRect().right ?? rect.right
+      hoverCard = { path, note, top: rect.top, left: side + 8 }
+    }
+    if (hoverCard) show()
+    else hoverTimer = setTimeout(show, HOVER_CARD_DELAY_MS)
+  }
+
+  // Folding or unfolding moves every row; a file gone from the list has no card.
+  $effect(() => {
+    void collapsed
+    untrack(hideHoverCard)
+  })
+  $effect(() => {
+    const path = hoverCard?.path
+    if (path && !fileRegistry.some((row) => row.path === path)) untrack(hideHoverCard)
+  })
+
+  onMount(() => {
+    window.addEventListener('pointerdown', hideHoverCard, true)
+    window.addEventListener('blur', hideHoverCard)
+    return () => {
+      window.removeEventListener('pointerdown', hideHoverCard, true)
+      window.removeEventListener('blur', hideHoverCard)
+      clearHoverTimer()
+    }
+  })
   // Collapsed by default — this section is a secondary, quick-recall
   // affordance (reopening something without re-importing), not the
   // primary file list, so it starts out of the way.
@@ -366,6 +421,28 @@
     onFilesCleared?.()
   }
 
+  // The rail's Recent files: a menu beside the clock at its foot.
+  let recentItems: MenuItem[] = $derived(
+    recentOnly.length === 0
+      ? [
+          {
+            id: 'none',
+            label: sidebarFilter.query.trim() ? 'No recent files match' : 'No recent files',
+            disabled: true,
+            onSelect: () => {},
+          },
+        ]
+      : recentOnly.map((file) => ({
+          id: file.path,
+          label: file.filename,
+          icon: 'file-text',
+          hint: importQueue.importing ? 'Wait for the import to finish' : file.path,
+          disabled: importQueue.importing,
+          testid: 'sidebar-recent-menu-file',
+          onSelect: () => handleRecent(file.path),
+        })),
+  )
+
   function toggleRecentSection() {
     recentSectionOpen = !recentSectionOpen
   }
@@ -504,7 +581,7 @@
       {/if}
     </div>
   {/if}
-  <div class="sidebar-list" data-testid="sidebar-file-list">
+  <div class="sidebar-list" data-testid="sidebar-file-list" onscroll={hideHoverCard}>
     {#each visibleFileRows as row (row.path)}
       <!-- The whole row opens the file: a click anywhere on it, or Enter/Space
            when focused. The X inside it is its own button. -->
@@ -513,12 +590,14 @@
         class:active={row.path === activePath}
         class:clickable={canOpen(row)}
         data-testid="file-row"
-        title={row.filename}
+        aria-label={collapsed ? row.filename : undefined}
         role="button"
         tabindex={canOpen(row) ? 0 : -1}
         aria-disabled={!canOpen(row)}
         onclick={() => handleReview(row)}
         onkeydown={(event) => handleRowKeydown(event, row)}
+        onmouseenter={(event) => handleRowHover(row.path, event.currentTarget as HTMLElement)}
+        onmouseleave={() => handleRowHover(null)}
       >
         <SidebarStatusDot status={row.status} />
         {#if !collapsed}
@@ -555,6 +634,7 @@
         {activePath}
         {onFileRemoved}
         animalFilter={filtering ? animalMatches : null}
+        onRowHover={handleRowHover}
       />
     {/if}
     {#if !hasAnything && !collapsed}
@@ -582,6 +662,7 @@
         aria-expanded={recentSectionOpen}
       >
         <Icon name={recentSectionOpen ? 'chevron-down' : 'chevron-right'} size={14} />
+        <Icon name="history" size={14} />
         <span>Recent files</span>
       </button>
       {#if recentSectionOpen}
@@ -610,30 +691,29 @@
     </div>
   {/if}
 
-  <div class="sidebar-footer">
-    <button
-      type="button"
-      class="sidebar-footer-btn"
-      data-testid="settings-button"
-      onclick={() => onSettingsOpen?.()}
-      title="Settings"
-      aria-label="Settings"
-    >
-      <Icon name="settings" size={16} />
-      {#if !collapsed}<span>Settings</span>{/if}
-    </button>
-    <button
-      type="button"
-      class="sidebar-footer-btn"
-      data-testid="about-button"
-      onclick={() => onAboutOpen?.()}
-      title="About"
-      aria-label="About"
-    >
-      <Icon name="info" size={16} />
-      {#if !collapsed}<span>About</span>{/if}
-    </button>
-  </div>
+  {#if collapsed}
+    <!-- Folded to its rail, the sidebar keeps Recent files at its foot: a
+         clock that lists them beside it. -->
+    <div class="sidebar-footer">
+      <MenuButton
+        items={recentItems}
+        label="Recent files"
+        testid="sidebar-recent-menu-button"
+        triggerClass="btn btn-sm sidebar-rail-btn"
+        placement="right"
+      >
+        {#snippet trigger()}
+          <Icon name="history" size={16} />
+        {/snippet}
+      </MenuButton>
+    </div>
+  {/if}
+
+  {#if hoverCard}
+    {#key hoverCard.path}
+      <FileHoverCard path={hoverCard.path} top={hoverCard.top} left={hoverCard.left} note={hoverCard.note} />
+    {/key}
+  {/if}
 
   {#if !collapsed}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -901,27 +981,7 @@
     align-items: center;
   }
 
-  .sidebar-footer-btn {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    width: 100%;
-    padding: var(--space-2) var(--space-3);
-    border: none;
-    border-radius: var(--radius-sm);
-    background: none;
-    color: var(--color-text-muted);
-    font-size: var(--font-size-sm);
-    text-align: left;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .sidebar-footer-btn:hover {
-    background: var(--color-surface-hover);
-    color: var(--color-text);
-  }
-
-  .sidebar.collapsed .sidebar-footer-btn {
+  .sidebar-footer :global(.sidebar-rail-btn) {
     width: 32px;
     height: 32px;
     padding: 0;

@@ -10,6 +10,7 @@
   import type { ArrhythmiaSettingsModel, BeatSettingsModel, DatabaseInfoResult } from '../../lib/api/types'
   import { formatBytes } from '../../lib/format'
   import Icon from '../shared/Icon.svelte'
+  import AboutSection from './AboutSection.svelte'
   import DetectionSettingsFields from './DetectionSettingsFields.svelte'
   import TimeFormatChoice from './TimeFormatChoice.svelte'
   import { setDetectionDefaults } from '../../lib/stores/recordingSettings.svelte'
@@ -38,12 +39,13 @@
     { mode: 'bw', label: 'Black & White', icon: 'contrast' },
   ]
 
-  type TabId = 'general' | 'review' | 'appearance' | 'database'
+  type TabId = 'general' | 'review' | 'appearance' | 'database' | 'about'
   const TABS: { id: TabId; label: string; icon: string }[] = [
     { id: 'general', label: 'Detection defaults', icon: 'settings' },
     { id: 'review', label: 'Review', icon: 'check-circle' },
     { id: 'appearance', label: 'Appearance', icon: 'monitor' },
     { id: 'database', label: 'Database', icon: 'folder' },
+    { id: 'about', label: 'About', icon: 'info' },
   ]
   let activeTab: TabId = $state('general')
 
@@ -419,7 +421,7 @@
             </p>
           </fieldset>
         </div>
-      {:else}
+      {:else if activeTab === 'database'}
         <div class="tab-panel" data-testid="settings-panel-database" role="tabpanel">
           <fieldset>
             <legend>Storage location</legend>
@@ -474,6 +476,10 @@
             </button>
           </fieldset>
         </div>
+      {:else}
+        <div class="tab-panel" data-testid="settings-panel-about" role="tabpanel">
+          <AboutSection />
+        </div>
       {/if}
     </div>
 
@@ -502,7 +508,7 @@
           disabled={saveState === 'saving'}
           onclick={onClose}
         >
-          Cancel
+          {activeTab === 'general' && loadState === 'loaded' ? 'Cancel' : 'Close'}
         </button>
         {#if activeTab === 'general' && loadState === 'loaded'}
           <button
@@ -592,7 +598,7 @@
 
   .settings-dialog {
     width: 100%;
-    max-width: 560px;
+    max-width: 640px;
     max-height: 85vh;
     display: flex;
     flex-direction: column;
@@ -619,6 +625,7 @@
   .settings-tabs {
     display: flex;
     gap: var(--space-1);
+    overflow-x: auto;
     padding: 0 var(--space-3);
     border-bottom: 1px solid var(--color-border);
     flex-shrink: 0;

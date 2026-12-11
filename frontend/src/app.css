@@ -82,6 +82,15 @@ button:disabled {
   white-space: nowrap;
 }
 
+.topbar-spacer {
+  flex: 1;
+}
+
+.topbar-settings.active {
+  background: var(--color-surface-hover);
+  color: var(--color-text);
+}
+
 .breadcrumb {
   display: flex;
   align-items: center;

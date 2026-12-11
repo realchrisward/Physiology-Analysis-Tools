@@ -29,11 +29,14 @@
   // renders it and issues the actions.
   // `inline`: the details open in the flow under the chip instead of floating
   // (the review's side panel, which scrolls and would clip a popover).
+  // `expanded`: no chip, the details shown straight away (the report popup
+  // opened from the review's status line).
   let {
     path,
     onUseAsReview,
     inline = false,
-  }: { path: string; onUseAsReview?: () => void; inline?: boolean } = $props()
+    expanded = false,
+  }: { path: string; onUseAsReview?: () => void; inline?: boolean; expanded?: boolean } = $props()
 
   const uid = $props.id()
 
@@ -205,6 +208,134 @@
   onblur={onWindowBlur}
 />
 
+{#snippet detailsBody()}
+  {#if summary}
+    <dl class="meta">
+      <dt>File</dt>
+      <dd class="path" data-testid="report-details-path">{summary.report_path}</dd>
+      <dt>Sheet</dt>
+      <dd data-testid="report-details-sheet">{summary.sheet} · label column <code>{summary.label_column}</code></dd>
+    </dl>
+
+    <h4>Beats in the report <span class="text-muted">({summary.total_beats})</span></h4>
+    <ul class="totals" data-testid="report-details-totals">
+      {#each REPORT_LABELS as label (label)}
+        <li title={REPORT_LABEL_TITLE[label]}>
+          <span class="swatch" style:background={`var(${REPORT_LABEL_COLOR_VAR[label]})`} aria-hidden="true"
+          ></span>
+          <span class="total-name">{REPORT_LABEL_NAME[label]}</span>
+          <strong>{summary.counts[String(label)] ?? 0}</strong>
+        </li>
+      {/each}
+    </ul>
+    {#if summary.skipped_rows > 0}
+      <p class="text-muted small" data-testid="report-details-skipped">
+        {summary.skipped_rows} {summary.skipped_rows === 1 ? 'row was' : 'rows were'} skipped (unreadable time
+        or label).
+      </p>
+    {/if}
+
+    <h4>Match with this recording</h4>
+    {#if match}
+      <ul class="totals" data-testid="report-details-match">
+        <li><span class="total-name">Matched to a beat detected here</span><strong>{match.matched}</strong></li>
+        <li><span class="total-name">Not detected by us</span><strong>{match.notDetected}</strong></li>
+        <li><span class="total-name">Extra beats of ours</span><strong>{match.extra}</strong></li>
+      </ul>
+    {:else}
+      <p class="text-muted small" data-testid="report-details-nomatch">
+        Beats have not been detected for this recording yet, so nothing can be matched.
+      </p>
+    {/if}
+
+    {#if agreementRows.length > 0}
+      <h4>Agreement with this review</h4>
+      <ul class="totals" data-testid="report-details-agreement">
+        {#each agreementRows as row (row.key)}
+          <li title={row.title}><span class="total-name">{row.name}</span><strong>{row.n}</strong></li>
+        {/each}
+      </ul>
+    {/if}
+
+    {#if differences.length > 0}
+      <h4>Detection settings that differ</h4>
+      <table class="diff" data-testid="report-details-differences">
+        <thead>
+          <tr><th scope="col">Setting</th><th scope="col">Report</th><th scope="col">Ours</th></tr>
+        </thead>
+        <tbody>
+          {#each differences as difference (difference.name)}
+            <tr>
+              <th scope="row">{difference.name}</th>
+              <td>{difference.report_value}</td>
+              <td>{difference.our_value}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    {/if}
+
+    {#if warnings.length > 0}
+      <h4>Warnings</h4>
+      <ul class="warnings" data-testid="report-details-warnings">
+        {#each warnings as warning, index (index)}
+          <li>{warning}</li>
+        {/each}
+      </ul>
+    {/if}
+
+    <div class="actions">
+      {#if onUseAsReview}
+        <button
+          type="button"
+          class="btn btn-sm use-as-review"
+          data-testid="report-use-as-review-button"
+          title="Make the report's beats, decisions and bad-data marks this recording's review (you can keep a backup of your review first)"
+          onclick={useAsReview}
+        >
+          Replace my review with this report…
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="btn btn-sm"
+        data-testid="report-replace-button"
+        title="Pick a different report file to compare with"
+        onclick={choose}
+      >
+        Compare with another report…
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-danger-text"
+        data-testid="report-remove-button"
+        title="Stop showing this report's labels. Your review is not changed."
+        onclick={remove}
+      >
+        Stop comparing
+      </button>
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet replaceError()}
+  {#if session.error}
+    <span class="replace-error text-danger" data-testid="report-replace-error" title={session.error}>
+      <Icon name="alert-circle" size={14} />
+      <span class="replace-error-text">{session.error}</span>
+      <button
+        type="button"
+        class="icon-btn dismiss"
+        data-testid="report-replace-error-dismiss"
+        aria-label="Dismiss"
+        onclick={() => dismissReportError(path)}
+      >
+        <Icon name="x" size={12} />
+      </button>
+    </span>
+  {/if}
+{/snippet}
+
 <div class="report-control" data-testid="report-control" bind:this={root}>
   {#if session.status === 'loading'}
     <!-- A report on a share that went offline can take minutes to fail: the
@@ -223,6 +354,25 @@
       <span class="chip-name">{summary.filename}</span>
       — choose Compare or Replace
     </span>
+  {:else if session.status === 'ready' && summary && expanded}
+    <div class="expanded" data-testid="report-details">
+      <div class="expanded-head">
+        <Icon name="file-text" size={16} />
+        <span class="expanded-title">
+          <span class="chip-mode">Comparing with</span>
+          <span class="expanded-name" data-testid="report-chip-name" title={summary.report_path}>{summary.filename}</span>
+        </span>
+        {#if match}
+          <span class="pill" class:pill-low={match.low} data-testid="report-match-pill" title={matchTitle}>
+            {match.percent}% matched
+          </span>
+        {/if}
+      </div>
+      {@render detailsBody()}
+    </div>
+    {#if session.error}
+      {@render replaceError()}
+    {/if}
   {:else if session.status === 'ready' && summary}
     <div class="chip-wrap">
       <button
@@ -276,129 +426,13 @@
           role="region"
           aria-label="Report details"
         >
-          <dl class="meta">
-            <dt>File</dt>
-            <dd class="path" data-testid="report-details-path">{summary.report_path}</dd>
-            <dt>Sheet</dt>
-            <dd data-testid="report-details-sheet">{summary.sheet} · label column <code>{summary.label_column}</code></dd>
-          </dl>
-
-          <h4>Beats in the report <span class="text-muted">({summary.total_beats})</span></h4>
-          <ul class="totals" data-testid="report-details-totals">
-            {#each REPORT_LABELS as label (label)}
-              <li title={REPORT_LABEL_TITLE[label]}>
-                <span class="swatch" style:background={`var(${REPORT_LABEL_COLOR_VAR[label]})`} aria-hidden="true"
-                ></span>
-                <span class="total-name">{REPORT_LABEL_NAME[label]}</span>
-                <strong>{summary.counts[String(label)] ?? 0}</strong>
-              </li>
-            {/each}
-          </ul>
-          {#if summary.skipped_rows > 0}
-            <p class="text-muted small" data-testid="report-details-skipped">
-              {summary.skipped_rows} {summary.skipped_rows === 1 ? 'row was' : 'rows were'} skipped (unreadable time
-              or label).
-            </p>
-          {/if}
-
-          <h4>Match with this recording</h4>
-          {#if match}
-            <ul class="totals" data-testid="report-details-match">
-              <li><span class="total-name">Matched to a beat detected here</span><strong>{match.matched}</strong></li>
-              <li><span class="total-name">Not detected by us</span><strong>{match.notDetected}</strong></li>
-              <li><span class="total-name">Extra beats of ours</span><strong>{match.extra}</strong></li>
-            </ul>
-          {:else}
-            <p class="text-muted small" data-testid="report-details-nomatch">
-              Beats have not been detected for this recording yet, so nothing can be matched.
-            </p>
-          {/if}
-
-          {#if agreementRows.length > 0}
-            <h4>Agreement with this review</h4>
-            <ul class="totals" data-testid="report-details-agreement">
-              {#each agreementRows as row (row.key)}
-                <li title={row.title}><span class="total-name">{row.name}</span><strong>{row.n}</strong></li>
-              {/each}
-            </ul>
-          {/if}
-
-          {#if differences.length > 0}
-            <h4>Detection settings that differ</h4>
-            <table class="diff" data-testid="report-details-differences">
-              <thead>
-                <tr><th scope="col">Setting</th><th scope="col">Report</th><th scope="col">Ours</th></tr>
-              </thead>
-              <tbody>
-                {#each differences as difference (difference.name)}
-                  <tr>
-                    <th scope="row">{difference.name}</th>
-                    <td>{difference.report_value}</td>
-                    <td>{difference.our_value}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          {/if}
-
-          {#if warnings.length > 0}
-            <h4>Warnings</h4>
-            <ul class="warnings" data-testid="report-details-warnings">
-              {#each warnings as warning, index (index)}
-                <li>{warning}</li>
-              {/each}
-            </ul>
-          {/if}
-
-          <div class="actions">
-            {#if onUseAsReview}
-              <button
-                type="button"
-                class="btn btn-sm use-as-review"
-                data-testid="report-use-as-review-button"
-                title="Make the report's beats, decisions and bad-data marks this recording's review (you can keep a backup of your review first)"
-                onclick={useAsReview}
-              >
-                Replace my review with this report…
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="btn btn-sm"
-              data-testid="report-replace-button"
-              title="Pick a different report file to compare with"
-              onclick={choose}
-            >
-              Compare with another report…
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm btn-danger-text"
-              data-testid="report-remove-button"
-              title="Stop showing this report's labels. Your review is not changed."
-              onclick={remove}
-            >
-              Stop comparing
-            </button>
-          </div>
+          {@render detailsBody()}
         </div>
       {/if}
     </div>
 
     {#if session.error}
-      <span class="replace-error text-danger" data-testid="report-replace-error" title={session.error}>
-        <Icon name="alert-circle" size={14} />
-        <span class="replace-error-text">{session.error}</span>
-        <button
-          type="button"
-          class="icon-btn dismiss"
-          data-testid="report-replace-error-dismiss"
-          aria-label="Dismiss"
-          onclick={() => dismissReportError(path)}
-        >
-          <Icon name="x" size={12} />
-        </button>
-      </span>
+      {@render replaceError()}
     {/if}
   {:else if session.status === 'error' || session.status === 'missing'}
     <div class="report-chip report-chip-error" data-testid="report-load-error" data-status={session.status}>
@@ -425,6 +459,7 @@
     <button
       type="button"
       class="btn btn-sm"
+      class:btn-primary={expanded}
       data-testid="load-report-button"
       title="Load an xlsx report with per-beat labels (2 arrhythmia, 1 not reviewed, 0 normal, -1 not arrhythmia) to compare with this recording's review, or to replace it"
       onclick={choose}
@@ -637,12 +672,41 @@
     box-shadow: none;
   }
 
+  .expanded {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    width: 100%;
+    font-size: var(--font-size-sm);
+  }
+
+  .expanded-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .expanded-title {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .expanded-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+  }
+
   .details.align-right {
     left: auto;
     right: 0;
   }
 
-  .details h4 {
+  .details h4,
+  .expanded h4 {
     margin: var(--space-1) 0 0;
     font-size: 0.75rem;
     font-weight: 600;

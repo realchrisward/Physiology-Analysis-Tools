@@ -36,6 +36,7 @@
     activePath = null,
     onFileRemoved,
     animalFilter = null,
+    onRowHover,
   }: {
     projects: FlagProject[]
     collapsed?: boolean
@@ -46,7 +47,15 @@
     // Set while the sidebar is filtered: only the recordings it accepts are
     // listed, and every project is shown unfolded so the matches are in view.
     animalFilter?: ((project: FlagProject, animal: FlagProjectAnimal) => boolean) | null
+    // The pointer came onto a recording's row (its file's details show beside
+    // the sidebar), or left it (null).
+    onRowHover?: (path: string | null, row?: HTMLElement, note?: string) => void
   } = $props()
+
+  function recordingNote(project: FlagProject, animal: FlagProjectAnimal): string {
+    const flags = animal.flags.length
+    return `${project.name} · ${animal.animalId}${flags > 0 ? ` · ${flags} flagged ${flags === 1 ? 'beat' : 'beats'}` : ''}`
+  }
 
   function shownRecordings(project: FlagProject): FlagProjectAnimal[] {
     const recordings = projectRecordings(project)
@@ -188,12 +197,15 @@
                 class:active={animal.filePath === activePath}
                 class:clickable={openable}
                 data-testid="flag-recording-row"
-                title={name}
+                title={row ? undefined : name}
                 role="button"
                 tabindex={openable ? 0 : -1}
                 aria-disabled={!openable}
                 onclick={() => openRecording(project, animal, row)}
                 onkeydown={(event) => activateOnKey(event, () => openRecording(project, animal, row))}
+                onmouseenter={(event) =>
+                  row && onRowHover?.(row.path, event.currentTarget as HTMLElement, recordingNote(project, animal))}
+                onmouseleave={() => onRowHover?.(null)}
               >
                 {#if !collapsed}
                   {#if animal.flags.length > 0}
