@@ -399,8 +399,9 @@
     beforeBeatChange = () => true,
     arrhythmiaRanges = [],
     selectedRangeId = null,
-    rangeDraft = null,
-    onRangeDraft,
+    periodPickTs = null,
+    onPeriodPicked,
+    onPeriodPickCancel,
     onRangeSelect,
     onRangeResize,
     onRangeDelete,
@@ -521,15 +522,19 @@
     // once, so ordinary navigation keeps its timing. Plain view moves (pan,
     // zoom, paging) never ask: the selection stays where it is.
     beforeBeatChange?: () => boolean | Promise<boolean>
-    // Arrhythmia ranges (episodes marked from one beat to another), the one
-    // being edited and a new one not saved yet: all the parent's. The graph
-    // draws them, and in range mode (E) proposes new ones (`onRangeDraft`,
-    // snapped to beats), selects them (`onRangeSelect`, null for none) and
-    // moves the selected one's edges to other beats (`onRangeResize`).
+    // Periods of arrhythmia (arrhythmia ranges, from one beat to another) and
+    // the one being edited: the parent's. The graph draws them, selects them
+    // (`onRangeSelect`, null for none) and moves the selected one's edges to
+    // other beats (`onRangeResize`).
     arrhythmiaRanges?: ArrhythmiaRange[]
     selectedRangeId?: number | null
-    rangeDraft?: { start: number; stop: number } | null
-    onRangeDraft?: (span: { start: number; stop: number }) => void
+    // A period being picked around the beat at this time (ticked as Period
+    // arrhythmia in its categories): a drag, or a click on the period's first
+    // and last beats, gives its span (`onPeriodPicked`, snapped to beats and
+    // always holding that beat); Esc or Cancel calls `onPeriodPickCancel`.
+    periodPickTs?: number | null
+    onPeriodPicked?: (span: { start: number; stop: number }) => void
+    onPeriodPickCancel?: () => void
     onRangeSelect?: (id: number | null) => void
     onRangeResize?: (id: number, start: number, stop: number) => void
     // Delete (the key) on the selected range.
@@ -574,8 +579,8 @@
   // How close (px) a press must be to the selected bad-data range's edge to
   // grab that edge and resize the range rather than draw a new one.
   const MARK_EDGE_HIT_PX = 8
-  // Height of the labelled band along the bottom of an arrhythmia range; a
-  // click on it opens the range, in any mode.
+  // Height of the labelled band along the bottom of a period of arrhythmia; a
+  // click on it opens the period.
   const RANGE_BAND_PX = 16
   // How long the cursor rests on a range or bad-data mark before its details
   // show, so they don't flicker up while the mouse just passes over.
@@ -909,14 +914,16 @@
   let overlayPos: { left: number; top: number } | null = $state(null)
   let overlayDismissedFor: number | null = $state(null)
 
-  // The range being edited, if a saved one is.
+  // The period being edited, if one is.
   let selectedRange: ArrhythmiaRange | null = $derived(
     selectedRangeId === null ? null : (arrhythmiaRanges.find((r) => r.id === selectedRangeId) ?? null),
   )
-  // The popover shows the range editor while a range is being edited, beside
-  // its last beat; otherwise the selected beat's details, beside it.
-  let overlayForRange = $derived(rangeDraft !== null || selectedRange !== null)
-  let overlayAnchorTs: number | null = $derived(rangeDraft?.stop ?? selectedRange?.stop ?? selectedBeatTs)
+  // Picking a period around a beat (see `periodPickTs`).
+  let picking = $derived(periodPickTs !== null)
+  // The popover shows the period editor while a period is being edited,
+  // beside its last beat; otherwise the selected beat's details, beside it.
+  let overlayForRange = $derived(selectedRange !== null)
+  let overlayAnchorTs: number | null = $derived(selectedRange?.stop ?? selectedBeatTs)
 
   function updateOverlayPos() {
     const anchor = overlayAnchorTs
@@ -948,8 +955,10 @@
     updateOverlayPos()
   })
 
+  // Out of the way while a period is picked on the trace (the banner says how).
   let showFocusOverlay = $derived(
     fullscreen &&
+      !picking &&
       focusOverlay !== undefined &&
       overlayPos !== null &&
       overlayAnchorTs !== null &&
@@ -1850,7 +1859,7 @@
     if (!badDataMode) hoveredMarkId = null
     if (badDataMode) {
       leaveAddBeatMode()
-      leaveRangeMode()
+      cancelPeriodPick()
     }
   }
 
@@ -1880,57 +1889,60 @@
     badDataMode = false
     hoveredMarkId = null
     selectedMarkId = null
-    leaveRangeMode()
+    cancelPeriodPick()
   }
 
-  // Arrhythmia-range mode (E). A drag across the trace, or a click on an
-  // episode's first beat and then on its last, proposes a range from beat to
-  // beat (`onRangeDraft`), which the parent opens in its editor. A click on a
-  // range selects it, and the selected range's (or the new one's) edges can
-  // be dragged onto other beats. The ranges themselves, the one being edited
-  // and the unsaved one are the parent's; this only draws and proposes.
-  let rangeMode: boolean = $state(false)
-  // A range being made by clicks: its first beat (the next beat clicked ends
-  // it), and the beat under the cursor it would end on.
+  // Periods of arrhythmia on the trace. A click on a period's band (or inside
+  // it, away from beats) selects it, and the selected period's edges can be
+  // dragged onto other beats. While a period is picked around a beat
+  // (`periodPickTs`), a drag across the trace, or a click on the period's
+  // first beat and then on its last, gives the period: snapped to beats and
+  // stretched to hold the picked beat. The periods and the one being edited
+  // are the parent's; this only draws, picks and moves edges.
+  // A period being picked by clicks: its first beat (the next beat clicked
+  // ends it), and the beat under the cursor it would end on.
   let rangeAnchorTs: number | null = $state(null)
   let rangeHoverTs: number | null = $state(null)
   // A drag in progress: as dragged, and snapped to the beats it covers (null
   // while it covers fewer than two).
   let rangeDragRaw: { start: number; stop: number } | null = $state(null)
   let rangeDragSpan: { start: number; stop: number } | null = $state(null)
-  // The range under the cursor in range mode, highlighted: a click opens it.
+  // The period whose band is under the cursor, highlighted: a click opens it.
   let hoveredRangeId: number | null = $state(null)
+  // The cursor is on an edge of the selected period: a drag moves that edge.
+  let overRangeEdge: boolean = $state(false)
 
-  function leaveRangeMode() {
-    if (!rangeMode && rangeAnchorTs === null) return
-    rangeMode = false
+  function resetPickState() {
     rangeAnchorTs = null
     rangeHoverTs = null
     rangeDragRaw = null
     rangeDragSpan = null
-    hoveredRangeId = null
+  }
+
+  // Stops picking a period (another mode was chosen, or Esc / Cancel).
+  function cancelPeriodPick() {
+    if (periodPickTs === null) return
+    resetPickState()
+    onPeriodPickCancel?.()
     chart?.redraw()
   }
 
-  function toggleRangeMode() {
-    if (rangeMode) {
-      leaveRangeMode()
-      return
-    }
-    rangeMode = true
-    badDataMode = false
-    hoveredMarkId = null
-    selectedMarkId = null
-    leaveAddBeatMode()
-  }
-
-  /** Range mode, with the beat at `ts` as a range's first beat: the next beat clicked ends it. */
-  export function startRangeFrom(ts: number): void {
-    if (!rangeMode) toggleRangeMode()
-    rangeAnchorTs = ts
-    rangeHoverTs = null
-    chart?.redraw()
-  }
+  // Each pick starts afresh, with the other modes put away.
+  $effect(() => {
+    const ts = periodPickTs
+    untrack(() => {
+      resetPickState()
+      hoveredRangeId = null
+      overRangeEdge = false
+      if (ts !== null) {
+        badDataMode = false
+        hoveredMarkId = null
+        selectedMarkId = null
+        if (addBeatMode) leaveAddBeatMode()
+      }
+      chart?.redraw()
+    })
+  })
 
   /** How many beats lie in `start`..`stop`, when the beats loaded cover all of it (else null). */
   export function beatsIn(start: number, stop: number): number | null {
@@ -1958,13 +1970,13 @@
     return lastBeats.map((beat) => beat.ts)
   }
 
-  // How many beats a range holds, when the loaded beats cover all of it.
+  // How many beats a period holds, when the loaded beats cover all of it.
   function rangeBeatCount(start: number, stop: number): number | null {
     if (!lastBeatsRange || lastBeatsRange.start > start || lastBeatsRange.end < stop) return null
     return countBeatsIn(beatTimes(), start, stop)
   }
 
-  /** The range under `xVal` (the shortest, where several overlap). */
+  /** The period under `xVal` (the shortest, where several overlap). */
   function rangeAt(xVal: number): ArrhythmiaRange | undefined {
     let best: ArrhythmiaRange | undefined
     for (const range of arrhythmiaRanges) {
@@ -1974,86 +1986,90 @@
     return best
   }
 
-  // Whether a point `yPx` from the plot's top is on the band ranges are labelled in.
+  // Whether a point `yPx` from the plot's top is on the band periods are labelled in.
   function onRangeBand(u: uPlot, yPx: number): boolean {
     return yPx >= u.over.clientHeight - RANGE_BAND_PX && yPx <= u.over.clientHeight
   }
 
+  // The edge of the selected period within reach of `xPx` (px from the
+  // plot's left), with the far edge, which stays where it is.
+  function selectedRangeEdgeAt(u: uPlot, xPx: number): { range: ArrhythmiaRange; fixed: number } | null {
+    const range = selectedRange
+    if (!range) return null
+    const toStart = Math.abs(u.valToPos(range.start, 'x') - xPx)
+    const toStop = Math.abs(u.valToPos(range.stop, 'x') - xPx)
+    if (Math.min(toStart, toStop) > MARK_EDGE_HIT_PX) return null
+    return { range, fixed: toStart <= toStop ? range.stop : range.start }
+  }
+
   function selectRangeFromGraph(id: number | null) {
-    rangeAnchorTs = null
-    rangeHoverTs = null
     onRangeSelect?.(id)
     chart?.redraw()
   }
 
-  // A click (not a drag) in range mode: a range's band opens that range; a
-  // beat starts a range there, or ends the one started; inside a range away
-  // from beats opens it; empty trace drops what was half-made or selected.
-  function handleRangeClick(u: uPlot, upEvent: MouseEvent) {
-    const rect = u.over.getBoundingClientRect()
-    const xVal = u.posToVal(upEvent.clientX - rect.left, 'x')
-    const range = rangeAt(xVal)
-    if (range && onRangeBand(u, upEvent.clientY - rect.top)) {
-      selectRangeFromGraph(range.id)
-      return
-    }
-    const beat = findNearestBeat(xVal, pxSpan(u, BEAT_HIT_TOLERANCE_PX))
-    if (beat) {
-      if (rangeAnchorTs === null || beat.ts === rangeAnchorTs) {
-        rangeAnchorTs = beat.ts
-        rangeHoverTs = null
-      } else {
-        const span = { start: Math.min(rangeAnchorTs, beat.ts), stop: Math.max(rangeAnchorTs, beat.ts) }
-        rangeAnchorTs = null
-        rangeHoverTs = null
-        onRangeDraft?.(span)
-      }
-      chart?.redraw()
-      return
-    }
-    if (range) {
-      selectRangeFromGraph(range.id)
-    } else if (rangeAnchorTs !== null) {
-      rangeAnchorTs = null
-      rangeHoverTs = null
-      chart?.redraw()
-    } else if (selectedRangeId !== null) {
-      selectRangeFromGraph(null)
-    }
+  // The period picked from `a` to `b`: stretched to hold the picked beat and
+  // snapped to the beats it covers (`slack` takes a beat a hair outside);
+  // null when that is fewer than two beats.
+  function pickedSpan(a: number, b: number, slack: number): { start: number; stop: number } | null {
+    const ts = periodPickTs
+    if (ts === null) return null
+    const snapped = snapSpanToBeats(beatTimes(), Math.min(a, b, ts), Math.max(a, b, ts), slack)
+    if (!snapped) return null
+    // The picked beat stays inside, even with the beats around it not loaded.
+    return { start: Math.min(snapped.start, ts), stop: Math.max(snapped.stop, ts) }
   }
 
-  // A press in range mode: on an edge of the range being edited (saved or
-  // new) it moves that edge to the beat the drag ends nearest; elsewhere a
-  // drag proposes a new range over the beats it covers. Shares
-  // `endActiveDrag` with the other drags, so an unmount mid-drag tears it down.
-  function handleRangeDragStart(u: uPlot, downEvent: MouseEvent) {
+  // A click while picking a period: a beat starts the period there, or ends
+  // the one started; anywhere else drops a start already made.
+  function handlePickClick(u: uPlot, upEvent: MouseEvent) {
     const rect = u.over.getBoundingClientRect()
-    const pressX = downEvent.clientX - rect.left
+    const xVal = u.posToVal(upEvent.clientX - rect.left, 'x')
+    const beat = findNearestBeat(xVal, pxSpan(u, BEAT_HIT_TOLERANCE_PX))
+    if (!beat) {
+      if (rangeAnchorTs !== null) {
+        rangeAnchorTs = null
+        rangeHoverTs = null
+        chart?.redraw()
+      }
+      return
+    }
+    if (rangeAnchorTs === null) {
+      rangeAnchorTs = beat.ts
+      rangeHoverTs = null
+      chart?.redraw()
+      return
+    }
+    // The same beat again leaves the period waiting for its other end.
+    const span = pickedSpan(rangeAnchorTs, beat.ts, 0)
+    if (!span) return
+    resetPickState()
+    chart?.redraw()
+    onPeriodPicked?.(span)
+  }
+
+  // A press while picking a period (`resize` null), or on an edge of the
+  // selected period. A drag while picking gives the period over the beats it
+  // covers; a drag from an edge moves that edge to the beat it ends nearest.
+  // A press that does not move is a click. Shares `endActiveDrag` with the
+  // other drags, so an unmount mid-drag tears it down.
+  function handleRangeDragStart(
+    u: uPlot,
+    downEvent: MouseEvent,
+    resize: { range: ArrhythmiaRange; fixed: number } | null,
+  ) {
+    const rect = u.over.getBoundingClientRect()
     const startPx = downEvent.clientX
     const slack = pxSpan(u, BEAT_HIT_TOLERANCE_PX)
-    let fixed = u.posToVal(pressX, 'x')
-
-    const editing = rangeDraft ?? selectedRange
-    let resizing = false
-    if (editing) {
-      const toStart = Math.abs(u.valToPos(editing.start, 'x') - pressX)
-      const toStop = Math.abs(u.valToPos(editing.stop, 'x') - pressX)
-      if (Math.min(toStart, toStop) <= MARK_EDGE_HIT_PX) {
-        resizing = true
-        // The far edge stays where it is.
-        fixed = toStart <= toStop ? editing.stop : editing.start
-      }
-    }
+    const pressVal = u.posToVal(startPx - rect.left, 'x')
 
     function spanTo(clientX: number): { start: number; stop: number } | null {
       const endVal = u.posToVal(clientX - rect.left, 'x')
-      if (resizing) {
+      if (resize) {
         const edge = findNearestBeat(endVal, Infinity)?.ts
-        if (edge === undefined || edge === fixed) return null
-        return { start: Math.min(fixed, edge), stop: Math.max(fixed, edge) }
+        if (edge === undefined || edge === resize.fixed) return null
+        return { start: Math.min(resize.fixed, edge), stop: Math.max(resize.fixed, edge) }
       }
-      const snapped = snapSpanToBeats(beatTimes(), fixed, endVal, slack)
-      return snapped && { start: snapped.start, stop: snapped.stop }
+      return pickedSpan(pressVal, endVal, slack)
     }
 
     function detach() {
@@ -2066,7 +2082,7 @@
 
     function onMove(moveEvent: MouseEvent) {
       if (Math.abs(moveEvent.clientX - startPx) < CLICK_DRAG_THRESHOLD_PX) return
-      rangeDragRaw = resizing ? null : { start: fixed, stop: u.posToVal(moveEvent.clientX - rect.left, 'x') }
+      rangeDragRaw = resize ? null : { start: pressVal, stop: u.posToVal(moveEvent.clientX - rect.left, 'x') }
       rangeDragSpan = spanTo(moveEvent.clientX)
       chart?.redraw()
     }
@@ -2077,22 +2093,22 @@
       detach()
       chart?.redraw()
       if (!moved) {
-        handleRangeClick(u, upEvent)
+        if (resize) handleBeatClick(u, upEvent)
+        else handlePickClick(u, upEvent)
+        return
+      }
+      if (resize) {
+        if (span && (span.start !== resize.range.start || span.stop !== resize.range.stop)) {
+          onRangeResize?.(resize.range.id, span.start, span.stop)
+        }
         return
       }
       if (!span) {
-        if (!resizing) showBadDataToast('A range runs from one beat to another: drag across at least two beats')
+        showBadDataToast('A period runs from one beat to another: take in at least one more beat')
         return
       }
-      rangeAnchorTs = null
-      rangeHoverTs = null
-      if (resizing && rangeDraft === null && selectedRange) {
-        if (span.start !== selectedRange.start || span.stop !== selectedRange.stop) {
-          onRangeResize?.(selectedRange.id, span.start, span.stop)
-        }
-      } else {
-        onRangeDraft?.(span)
-      }
+      resetPickState()
+      onPeriodPicked?.(span)
     }
 
     document.addEventListener('mousemove', onMove)
@@ -2100,13 +2116,25 @@
     endActiveDrag = detach
   }
 
-  // Range mode: the range under the cursor is highlighted; while a range is
-  // being made by clicks, the beat under the cursor shows where it would end.
+  // While picking with a first beat held, the beat under the cursor shows
+  // where the period would end. Otherwise a period's band under the cursor is
+  // highlighted (a click opens it), and so is an edge of the selected period
+  // (a drag moves it).
   function handleRangeHover(u: uPlot, event: MouseEvent) {
-    if (!rangeMode || rangeDragRaw || rangeDragSpan) return
+    if (rangeDragRaw || rangeDragSpan) return
+    if (badDataMode || addBeatMode) {
+      if (hoveredRangeId !== null || overRangeEdge) {
+        hoveredRangeId = null
+        overRangeEdge = false
+        chart?.redraw()
+      }
+      return
+    }
     const rect = u.over.getBoundingClientRect()
-    const xVal = u.posToVal(event.clientX - rect.left, 'x')
-    if (rangeAnchorTs !== null) {
+    const xPx = event.clientX - rect.left
+    const xVal = u.posToVal(xPx, 'x')
+    if (picking) {
+      if (rangeAnchorTs === null) return
       const ts = findNearestBeat(xVal, Infinity)?.ts ?? null
       if (ts !== rangeHoverTs) {
         rangeHoverTs = ts
@@ -2114,7 +2142,10 @@
       }
       return
     }
-    const next = rangeAt(xVal)?.id ?? null
+    const edge = selectedRangeEdgeAt(u, xPx) !== null
+    if (edge !== overRangeEdge) overRangeEdge = edge
+    const range = rangeAt(xVal)
+    const next = range && onRangeBand(u, event.clientY - rect.top) ? range.id : null
     if (next !== hoveredRangeId) {
       hoveredRangeId = next
       chart?.redraw()
@@ -2640,8 +2671,8 @@
   function handleBeatClick(u: uPlot, upEvent: MouseEvent) {
     const rect = u.over.getBoundingClientRect()
     const xVal = u.posToVal(upEvent.clientX - rect.left, 'x')
-    // An arrhythmia range's labelled band opens that range; so does a click
-    // inside a range that is not on a beat.
+    // A period's labelled band opens that period; so does a click inside a
+    // period that is not on a beat.
     const range = rangeAt(xVal)
     if (range && onRangeBand(u, upEvent.clientY - rect.top)) {
       selectRangeFromGraph(range.id)
@@ -2684,8 +2715,14 @@
       handleBadDataDragStart(u, downEvent)
       return
     }
-    if (rangeMode) {
-      handleRangeDragStart(u, downEvent)
+    if (picking) {
+      handleRangeDragStart(u, downEvent, null)
+      return
+    }
+    // An edge of the selected period: the drag moves it to another beat.
+    const edge = addBeatMode ? null : selectedRangeEdgeAt(u, downEvent.clientX - u.over.getBoundingClientRect().left)
+    if (edge) {
+      handleRangeDragStart(u, downEvent, edge)
       return
     }
 
@@ -3601,8 +3638,8 @@
   const REVIEW_STATUS_LABEL: Record<ReviewStatus, string> = {
     unreviewed: 'Unreviewed',
     reviewed: 'Reviewed · no decision',
-    confirmed: 'Arrhythmia',
-    rejected: 'Not arrhythmia',
+    confirmed: 'Reviewed arrhythmia',
+    rejected: 'Reviewed not arrhythmia',
   }
 
   const REVIEW_STATUS_TESTID: Record<ReviewStatus, string> = {
@@ -3795,6 +3832,7 @@
           })
           u.over.addEventListener('mouseleave', () => {
             hideRegionTip()
+            overRangeEdge = false
             if (hoveredMarkId !== null || hoveredRangeId !== null || rangeHoverTs !== null) {
               hoveredMarkId = null
               hoveredRangeId = null
@@ -3915,9 +3953,9 @@
     return badDataMarks.find((mark) => xVal >= mark.start && xVal <= mark.stop)
   }
 
-  // Paints one arrhythmia range: a tint over the plot, lines on its first
-  // and last beat (dashed while it is not saved), and a band along the
-  // bottom labelled with its categories. Unlike a bad-data mark, which is a
+  // Paints one period of arrhythmia: a tint over the plot, lines on its
+  // first and last beat (dashed while it is being picked), and a band along
+  // the bottom labelled with its categories. Unlike a bad-data mark, which is a
   // plain red tint, so the two never read as the same thing (also in black &
   // white, where the band and its label tell them apart).
   function paintRange(
@@ -3978,9 +4016,9 @@
     return `${range.uncertain ? 'Unsure · ' : ''}${rangeCategoryText(range.categories)}`
   }
 
-  // Draws the arrhythmia ranges, the unsaved one, a drag in progress and a
-  // range being made by clicks. Painted in `drawClear` like the bad-data
-  // marks (before them, so bad data reads on top), under the trace.
+  // Draws the periods of arrhythmia, a drag in progress and a period being
+  // picked. Painted in `drawClear` like the bad-data marks (before them, so
+  // bad data reads on top), under the trace.
   function rangePlugin(): uPlot.Plugin {
     return {
       hooks: {
@@ -3997,23 +4035,15 @@
             const strong = { fill: cssVar('--color-range-fill-hover', 'rgba(79, 70, 229, 0.22)'), stroke, text }
 
             for (const range of arrhythmiaRanges) {
-              const selected = range.id === selectedRangeId && rangeDraft === null
+              const selected = range.id === selectedRangeId
               const highlighted = selected || range.id === hoveredRangeId
-              // A saved range being dragged to new edges shows there instead.
+              // A period being dragged to new edges shows there instead.
               const moving = selected && rangeDragSpan !== null && rangeDragRaw === null
               if (moving) continue
               paintRange(u, range.start, range.stop, highlighted ? strong : calm, {
                 label: rangeLabel(range),
                 selected,
-                handles: selected && rangeMode,
-              })
-            }
-            if (rangeDraft && !(rangeDragSpan && rangeDragRaw === null)) {
-              paintRange(u, rangeDraft.start, rangeDraft.stop, strong, {
-                label: 'New range (not saved)',
-                selected: true,
-                handles: rangeMode,
-                dashed: true,
+                handles: selected && !picking,
               })
             }
             if (rangeDragRaw) {
@@ -4031,13 +4061,12 @@
                 dashed: true,
               })
             }
-            if (rangeAnchorTs !== null) {
-              const end = rangeHoverTs ?? rangeAnchorTs
-              if (end !== rangeAnchorTs) {
-                const lo = Math.min(rangeAnchorTs, end)
-                const hi = Math.max(rangeAnchorTs, end)
-                paintRange(u, lo, hi, strong, {
-                  label: `${countBeatsIn(beatTimes(), lo, hi)} beats`,
+            if (rangeAnchorTs !== null && !rangeDragSpan) {
+              // The period the next click would make (with the picked beat).
+              const span = pickedSpan(rangeAnchorTs, rangeHoverTs ?? rangeAnchorTs, 0)
+              if (span) {
+                paintRange(u, span.start, span.stop, strong, {
+                  label: `${countBeatsIn(beatTimes(), span.start, span.stop)} beats`,
                   dashed: true,
                 })
               }
@@ -4045,6 +4074,15 @@
               const x = u.valToPos(rangeAnchorTs, 'x', true)
               ctx.fillStyle = stroke
               ctx.fillRect(x - 1.5 * uPlot.pxRatio, u.bbox.top, 3 * uPlot.pxRatio, u.bbox.height)
+            }
+            if (periodPickTs !== null) {
+              // The beat the period is picked around, which it always holds.
+              const x = u.valToPos(periodPickTs, 'x', true)
+              ctx.fillStyle = stroke
+              ctx.setLineDash([])
+              ctx.globalAlpha = 0.8
+              ctx.fillRect(x - 1 * uPlot.pxRatio, u.bbox.top, 2 * uPlot.pxRatio, u.bbox.height)
+              ctx.globalAlpha = 1
             }
             ctx.restore()
           } catch {
@@ -4435,15 +4473,20 @@
       // also drop the technician out of focus mode behind it.
       if (event.key === 'Escape') {
         if (document.querySelector('[role="dialog"]')) return
-        if (showFocusOverlay) {
+        if (picking) {
+          // Picking a period: drop its first beat, then the pick itself.
+          if (rangeAnchorTs !== null) {
+            rangeAnchorTs = null
+            rangeHoverTs = null
+            chart?.redraw()
+          } else {
+            cancelPeriodPick()
+          }
+        } else if (showFocusOverlay) {
           overlayDismissedFor = overlayAnchorTs
         } else if (selectedMarkId !== null) {
           selectMark(null)
-        } else if (rangeAnchorTs !== null) {
-          rangeAnchorTs = null
-          rangeHoverTs = null
-          chart?.redraw()
-        } else if (rangeDraft !== null || selectedRangeId !== null) {
+        } else if (selectedRangeId !== null) {
           selectRangeFromGraph(null)
         } else if (pendingBeat) {
           pendingBeat = null
@@ -4453,8 +4496,6 @@
         } else if (badDataMode) {
           badDataMode = false
           hoveredMarkId = null
-        } else if (rangeMode) {
-          leaveRangeMode()
         } else if (fullscreen) {
           fullscreen = false
           toolsCollapsed = false
@@ -4548,15 +4589,10 @@
           if (selectedMark) {
             event.preventDefault()
             void removeBadDataMark(selectedMark)
-          } else if (selectedRange && rangeDraft === null) {
+          } else if (selectedRange) {
             event.preventDefault()
             onRangeDelete?.(selectedRange.id)
           }
-          break
-        case 'e':
-        case 'E':
-          event.preventDefault()
-          toggleRangeMode()
           break
         case 'b':
         case 'B':
@@ -4596,16 +4632,18 @@
   $effect(() => {
     arrhythmiaRanges
     selectedRangeId
-    rangeDraft
     chart?.redraw()
   })
 
-  // A range that is gone (deleted, or replaced by a reload) is not hovered.
+  // A period that is gone (deleted, or replaced by a reload) is not hovered,
+  // and one no longer selected has no edge to grab.
   $effect(() => {
     const ids = new Set(arrhythmiaRanges.map((r) => r.id))
+    const selected = selectedRangeId
     untrack(() => {
       if (hoveredRangeId !== null && !ids.has(hoveredRangeId)) hoveredRangeId = null
       if (regionTip && regionTip.rangeIds.some((id) => !ids.has(id))) hideRegionTip()
+      if (selected === null || !ids.has(selected)) overRangeEdge = false
     })
   })
 
@@ -4750,20 +4788,6 @@
       >
         <Icon name="crop" size={14} />
         {badDataMode ? 'Exit bad data mode' : 'Mark bad data'}
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        class:btn-active={rangeMode}
-        data-testid="range-mode-button"
-        aria-pressed={rangeMode}
-        title={rangeMode
-          ? 'Leave arrhythmia range marking (Esc)'
-          : 'Mark an arrhythmia episode from one beat to another (E)'}
-        onclick={toggleRangeMode}
-      >
-        <Icon name="range" size={14} />
-        {rangeMode ? 'Exit range mode' : 'Arrhythmia range'}
       </button>
       <button
         type="button"
@@ -5038,35 +5062,24 @@
     </div>
   {/if}
 
-  {#if rangeMode}
-    <div class="mode-banner range-mode-banner" data-testid="range-mode-banner">
+  {#if periodPickTs !== null}
+    <div class="mode-banner range-mode-banner" data-testid="period-pick-banner">
       <Icon name="range" size={14} />
       {#if rangeAnchorTs !== null}
-        <span data-testid="range-anchor-hint">
-          <strong>Range from the beat at {formatTime(rangeAnchorTs, timeStyle, 3)}.</strong>
-          Click the last beat of the episode.
+        <span data-testid="period-pick-anchor-hint">
+          <strong>Period from the beat at {formatTime(rangeAnchorTs, timeStyle, 3)}.</strong>
+          Click the period's other end.
         </span>
-        <button
-          type="button"
-          class="btn btn-sm"
-          data-testid="range-anchor-cancel-button"
-          onclick={() => {
-            rangeAnchorTs = null
-            rangeHoverTs = null
-            chart?.redraw()
-          }}
-        >
-          Cancel <kbd>Esc</kbd>
-        </button>
       {:else}
         <span>
-          <strong>Marking an arrhythmia range.</strong> Drag from the episode's first beat to its last, or click
-          the two beats; the ends snap to beats. Click a range to edit it.
+          <strong>Select the period around the beat at {formatTime(periodPickTs, timeStyle, 3)}.</strong>
+          Drag across it, or click its first and last beats; the ends snap to beats and the period always holds
+          this beat.
         </span>
-        <button type="button" class="btn btn-sm" data-testid="exit-range-mode-button" onclick={toggleRangeMode}>
-          Done <kbd>Esc</kbd>
-        </button>
       {/if}
+      <button type="button" class="btn btn-sm" data-testid="period-pick-cancel-button" onclick={cancelPeriodPick}>
+        Cancel <kbd>Esc</kbd>
+      </button>
     </div>
   {/if}
 
@@ -5154,8 +5167,9 @@
   <div class="graph-stage">
   <div
     class="ecg-graph-container"
-    class:marking={badDataMode || addBeatMode || rangeMode}
+    class:marking={badDataMode || addBeatMode || picking}
     class:over-mark={hoveredMarkId !== null || hoveredRangeId !== null}
+    class:over-edge={overRangeEdge && !picking}
     data-testid="ecg-graph-container"
     bind:this={containerEl}
     bind:clientWidth={containerWidth}
@@ -5168,12 +5182,12 @@
       style={`left: ${overlayPos.left}px; top: ${overlayPos.top}px; width: ${OVERLAY_WIDTH_PX}px`}
     >
       <div class="focus-overlay-header">
-        <span class="focus-overlay-title">{overlayForRange ? 'Arrhythmia range' : 'Beat details'}</span>
+        <span class="focus-overlay-title">{overlayForRange ? 'Period arrhythmia' : 'Beat details'}</span>
         <button
           type="button"
           class="icon-btn"
           data-testid="focus-overlay-close"
-          aria-label={overlayForRange ? 'Close the range' : 'Close beat details'}
+          aria-label={overlayForRange ? 'Close the period' : 'Close beat details'}
           title="Close (Esc)"
           onclick={() => (overlayDismissedFor = overlayAnchorTs)}
         >
@@ -5211,7 +5225,7 @@
         <div class="region-tip-item" data-testid="region-tip-range">
           <div class="region-tip-title">
             <span class="region-tip-swatch region-tip-swatch--range" aria-hidden="true"></span>
-            Arrhythmia range
+            Period arrhythmia
             {#if range.uncertain}<span class="region-tip-badge">Unsure</span>{/if}
           </div>
           <div class="region-tip-categories">{rangeCategoryText(range.categories)}</div>
@@ -5301,13 +5315,13 @@
         bind:this={overviewEl}
         bind:clientWidth={overviewWidth}
         onpointerdown={handleOverviewPointerDown}
-        title="The whole recording: flagged beats (amber to review, blue looked at, green decided), arrhythmia ranges (indigo, along the top) and bad data (red, along the bottom). Drag the box or click to move."
+        title="The whole recording: flagged beats (amber to review, blue looked at, green decided), periods of arrhythmia (indigo, along the top) and bad data (red, along the bottom). Drag the box or click to move."
       >
         <canvas class="overview-canvas" bind:this={overviewCanvas} aria-hidden="true"></canvas>
         {#if arrhythmiaRanges.length > 0}
           <div data-testid="arrhythmia-ranges-bar" class="arrhythmia-ranges-bar">
             {#each arrhythmiaRanges as range (range.id)}
-              {@const text = `Arrhythmia range ${formatTime(range.start, timeStyle, 2)} to ${formatTime(range.stop, timeStyle, 2)}: ${rangeLabel(range)}`}
+              {@const text = `Period arrhythmia ${formatTime(range.start, timeStyle, 2)} to ${formatTime(range.stop, timeStyle, 2)}: ${rangeLabel(range)}`}
               <button
                 type="button"
                 data-testid="arrhythmia-range-mark"
@@ -5579,7 +5593,7 @@
           </span>
         {/each}
       </div>
-      {#if arrhythmiaRanges.length > 0 || badDataMarks.length > 0 || rangeDraft}
+      {#if arrhythmiaRanges.length > 0 || badDataMarks.length > 0}
         <!-- The key to the stretches marked by hand, shaded behind the trace. -->
         <div class="legend-row" data-testid="legend-region-key" role="group" aria-label="Marked stretches">
           <span
@@ -5588,9 +5602,12 @@
           >
             Marked
           </span>
-          <span class="legend-region" title="Arrhythmia episodes marked from one beat to another (E)">
+          <span
+            class="legend-region"
+            title="Periods of arrhythmia, marked around a beat by ticking Period arrhythmia in its categories"
+          >
             <span class="legend-region-swatch legend-region-swatch--range" aria-hidden="true"></span>
-            Arrhythmia range
+            Period arrhythmia
             <span class="legend-chip-count" data-testid="legend-count-ranges">{arrhythmiaRanges.length}</span>
           </span>
           <span class="legend-region" title="Unusable stretches of trace (B)">
@@ -5858,6 +5875,10 @@
 
   .ecg-graph-container.over-mark {
     cursor: pointer;
+  }
+
+  .ecg-graph-container.over-edge {
+    cursor: ew-resize;
   }
 
   .beat-nav {

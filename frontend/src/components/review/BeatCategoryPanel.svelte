@@ -3,9 +3,9 @@
   import { deleteBeat, updateBeatCategory, type BeatReviewAction } from '../../lib/api/persistence'
   import { clearPendingUncertain, isPendingUncertain, setPendingUncertain } from '../../lib/stores/reviewGuard.svelte'
   import { shouldIgnoreShortcut } from '../../lib/shortcuts'
-  import type { CategoryUpdateResult, WindowBeat } from '../../lib/api/types'
+  import type { ArrhythmiaRange, CategoryUpdateResult, WindowBeat } from '../../lib/api/types'
   import Icon from '../shared/Icon.svelte'
-  import { formatDecimal, formatEditTime } from '../../lib/format'
+  import { formatDecimal, formatDuration, formatEditTime } from '../../lib/format'
   import { formatTime } from '../../lib/timeFormat'
   import { currentTimeStyle } from '../../lib/stores/graphPrefs.svelte'
   import { CATEGORY_COLOR_VAR } from '../../lib/categories'
@@ -43,6 +43,14 @@
     onUpdated,
     onDeleted,
     onTouched,
+    periods = [],
+    periodPicking = false,
+    periodSaving = false,
+    periodBusy = false,
+    onPeriodStart,
+    onPeriodCancel,
+    onPeriodRemove,
+    onPeriodOpen,
   }: {
     path: string
     beat: WindowBeat
@@ -53,6 +61,20 @@
     // Something was done to the beat that saves nothing yet (Unsure ticked
     // before deciding): the parent counts the beat as looked at.
     onTouched?: () => void
+    // The periods of arrhythmia (arrhythmia ranges) the beat lies in, and
+    // whether one is being picked around it on the graph (`periodPicking`)
+    // or saved (`periodSaving`). Ticking Period arrhythmia asks for a period
+    // around the beat (`onPeriodStart`); unticking stops the pick
+    // (`onPeriodCancel`) or deletes the periods it lies in (`onPeriodRemove`,
+    // with Undo). `onPeriodOpen` opens one in the period editor.
+    periods?: ArrhythmiaRange[]
+    periodPicking?: boolean
+    periodSaving?: boolean
+    periodBusy?: boolean
+    onPeriodStart?: () => void
+    onPeriodCancel?: () => void
+    onPeriodRemove?: (ids: number[]) => void
+    onPeriodOpen?: (period: ArrhythmiaRange) => void
   } = $props()
 
   // `beat` is a plain prop from the parent's last fetch and never updates
@@ -160,6 +182,38 @@
     }
     void submit('confirm')
   }
+
+  // Period arrhythmia: offered among the categories of an Arrhythmia beat,
+  // ticked while the beat lies in a period or one is being picked (or saved)
+  // around it. Not a beat category: it marks a period (an arrhythmia range,
+  // saved with the beat's categories), so it doesn't count toward them.
+  let periodOffered = $derived(reviewState === 'confirmed' && !needCategory)
+  let periodChecked = $derived(periodPicking || periodSaving || periods.length > 0)
+
+  function handlePeriodChange(event: Event) {
+    const box = event.currentTarget as HTMLInputElement
+    if (box.checked) onPeriodStart?.()
+    else if (periodPicking) onPeriodCancel?.()
+    else if (periods.length > 0) onPeriodRemove?.(periods.map((period) => period.id))
+    // Shows what holds now (a deletion shows once it is done).
+    box.checked = periodChecked
+  }
+
+  function periodTitle(): string {
+    if (periodPicking) return 'Untick to stop selecting the period'
+    if (periods.length > 0) {
+      return periods.length === 1
+        ? 'Untick to delete the period this beat lies in'
+        : `Untick to delete the ${periods.length} periods this beat lies in`
+    }
+    return 'Tick to mark a period of arrhythmia around this beat: you then select it on the graph'
+  }
+
+  // A period is picked around an Arrhythmia beat: a decision taken off or
+  // changed meanwhile stops the pick.
+  $effect(() => {
+    if (periodPicking && reviewState !== 'confirmed') untrack(() => onPeriodCancel?.())
+  })
 
   function decide(action: 'confirm' | 'reject') {
     if (!isChosen(action)) {
@@ -281,6 +335,8 @@
         categoryOverride = [category as ReassignableCategory]
       }
       if (action === 'confirm' || action === 'reject') needCategory = false
+      // Marked Arrhythmia: the categories open, Period arrhythmia among them.
+      if (action === 'confirm') pickerOpen = true
       if (action === 'reject') pickerOpen = false
     } else {
       errorMessage = result.error ?? 'Category update failed'
@@ -520,6 +576,38 @@
         {/each}
       </ul>
     {/if}
+    {#if periodPicking}
+      <div class="period-row" data-testid="period-picking" role="status">
+        <span class="period-swatch" aria-hidden="true"></span>
+        <span class="period-text">Select the period on the graph: drag across it, or click its first and last beats.</span>
+        <button type="button" class="btn btn-sm" data-testid="period-pick-cancel" onclick={() => onPeriodCancel?.()}>
+          Cancel
+        </button>
+      </div>
+    {:else if periodSaving}
+      <div class="period-row" role="status">
+        <span class="period-swatch" aria-hidden="true"></span>
+        <span class="period-text">Saving the period…</span>
+      </div>
+    {/if}
+    {#each periods as period (period.id)}
+      <div class="period-row" data-testid="beat-period">
+        <span class="period-swatch" aria-hidden="true"></span>
+        <span class="period-text">
+          Period arrhythmia · {formatTime(period.start, currentTimeStyle(), 2)} – {formatTime(period.stop, currentTimeStyle(), 2)}
+          <span class="text-muted">({formatDuration(period.stop - period.start)}{period.uncertain ? ', unsure' : ''})</span>
+        </span>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          data-testid="beat-period-edit"
+          title="Open the period: its categories, an Unsure mark, a note, or delete it"
+          onclick={() => onPeriodOpen?.(period)}
+        >
+          Edit
+        </button>
+      </div>
+    {/each}
     {#if needCategory || missingCategory}
       <p class="category-prompt" data-testid="categories-needed" role="status">
         {needCategory
@@ -544,6 +632,19 @@
             {CATEGORY_LABELS[cat]}
           </label>
         {/each}
+        {#if periodOffered}
+          <label class="category-option period-option" title={periodTitle()}>
+            <input
+              type="checkbox"
+              data-testid="period-arrhythmia-option"
+              checked={periodChecked}
+              disabled={submitting || periodBusy || periodSaving}
+              onchange={handlePeriodChange}
+            />
+            <span class="period-swatch" aria-hidden="true"></span>
+            Period arrhythmia
+          </label>
+        {/if}
       </fieldset>
     {/if}
   </div>
@@ -750,6 +851,42 @@
   .category-option:has(input:disabled) {
     cursor: default;
     opacity: 0.7;
+  }
+
+  /* Period arrhythmia: under the categories, as it marks a stretch of beats. */
+  .period-option {
+    grid-column: 1 / -1;
+    margin-top: 2px;
+    padding-top: var(--space-2);
+    border-top: 1px dashed var(--color-border);
+  }
+
+  .period-swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    flex-shrink: 0;
+    border: 1px solid var(--color-range-stroke, #4f46e5);
+    border-radius: 2px;
+    background: var(--color-range-fill-hover, rgba(79, 70, 229, 0.22));
+  }
+
+  .period-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin: var(--space-2) 0 0;
+    padding: var(--space-1) var(--space-2);
+    border-left: 3px solid var(--color-range-stroke, #4f46e5);
+    border-radius: var(--radius-sm, 4px);
+    background: var(--color-range-fill, rgba(79, 70, 229, 0.1));
+    font-size: var(--font-size-sm);
+  }
+
+  .period-text {
+    flex: 1;
+    min-width: 0;
+    font-variant-numeric: tabular-nums;
   }
 
   .visually-hidden {

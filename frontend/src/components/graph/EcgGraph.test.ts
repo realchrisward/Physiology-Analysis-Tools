@@ -1505,7 +1505,7 @@ describe('EcgGraph hide-rejected filter', () => {
     await fireEvent.click(notArrhythmia)
 
     expect(notArrhythmia).toHaveAttribute('aria-pressed', 'false')
-    expect(screen.getByTestId('legend-filter-summary')).toHaveTextContent('all but Not arrhythmia')
+    expect(screen.getByTestId('legend-filter-summary')).toHaveTextContent('all but Reviewed not arrhythmia')
     // Purely a local re-merge of data already held — no network round trip.
     expect(fetchMock.mock.calls.length).toBe(callsBefore)
   })

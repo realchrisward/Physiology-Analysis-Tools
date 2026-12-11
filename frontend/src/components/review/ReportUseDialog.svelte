@@ -230,7 +230,7 @@
           <span class="fact"><strong>{summary.bad_data_marks.length}</strong> bad-data ranges</span>
         {/if}
         {#if (summary.arrhythmia_ranges?.length ?? 0) > 0}
-          <span class="fact"><strong>{summary.arrhythmia_ranges?.length}</strong> arrhythmia ranges</span>
+          <span class="fact"><strong>{summary.arrhythmia_ranges?.length}</strong> arrhythmia periods</span>
         {/if}
         {#if match}
           <span class="fact" class:fact-warn={match.low} data-testid="report-use-match">
@@ -333,7 +333,7 @@
                 <td><strong>{summary.bad_data_marks.length}</strong></td>
               </tr>
               <tr>
-                <th scope="row" title="Arrhythmia episodes marked from one beat to another">Arrhythmia ranges</th>
+                <th scope="row" title="Periods of arrhythmia, each from one beat to another">Arrhythmia periods</th>
                 <td>{hasSaved && saved ? (saved.arrhythmia_ranges ?? 0) : '—'}</td>
                 <td><strong>{summary.arrhythmia_ranges?.length ?? 0}</strong></td>
               </tr>

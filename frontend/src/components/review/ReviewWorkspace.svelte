@@ -22,12 +22,7 @@
     updateBeatCategory,
     type ArrhythmiaRangeFields,
   } from '../../lib/api/persistence'
-  import {
-    rangeCategoryText,
-    rangesAt,
-    sortRanges,
-    suggestedRangeCategories,
-  } from '../../lib/arrhythmiaRanges'
+  import { rangeCategoryText, rangesAt, sortRanges } from '../../lib/arrhythmiaRanges'
   import { formatTime, resolveTimeStyle, type TimeStyle } from '../../lib/timeFormat'
   import EcgGraph, { type BeatCounts, type FlaggedBeat } from '../graph/EcgGraph.svelte'
   import DetectionSettingsFields from '../settings/DetectionSettingsFields.svelte'
@@ -253,24 +248,34 @@
   // brand-new file (`found === false`) or if the state check itself fails.
   let initialBadDataMarks: BadDataMark[] = $state([])
 
-  // Arrhythmia ranges: episodes marked from one beat to another (see
-  // lib/arrhythmiaRanges.ts), from the saved review. The graph draws them and
-  // proposes new ones; the side panel edits the one selected, or the new one
-  // (`rangeDraft`, not saved until the technician says so).
+  // Periods of arrhythmia (arrhythmia ranges, see lib/arrhythmiaRanges.ts):
+  // from one beat to another, marked around an Arrhythmia beat by ticking
+  // Period arrhythmia in its categories, from the saved review. The graph
+  // draws them; the side panel edits the one selected.
   let arrhythmiaRanges: ArrhythmiaRange[] = $state([])
   let selectedRangeId: number | null = $state(null)
-  let rangeDraft: { start: number; stop: number } | null = $state(null)
-  // Bumped for each new range proposed, so its editor starts afresh.
-  let rangeDraftSeq: number = $state(0)
+  // A period being picked on the graph around the selected beat at `ts`.
+  let periodPick: { ts: number } | null = $state(null)
+  // The beat whose picked period is being saved.
+  let periodSavingTs: number | null = $state(null)
   let rangeBusy: boolean = $state(false)
   let rangeError: string | null = $state(null)
-  // The last range action, with Undo for a deletion.
+  // The last period action, with Undo.
   let rangeNotice: { text: string; undo?: () => void } | null = $state(null)
   let rangeNoticeTimer: ReturnType<typeof setTimeout> | undefined
   let selectedRange: ArrhythmiaRange | null = $derived(
     selectedRangeId === null ? null : (arrhythmiaRanges.find((r) => r.id === selectedRangeId) ?? null),
   )
-  let rangeEditing = $derived(rangeDraft !== null || selectedRange !== null)
+  let rangeEditing = $derived(selectedRange !== null)
+
+  // A period is only picked around the beat selected: another beat, or none,
+  // ends the pick.
+  $effect(() => {
+    const ts = selectedBeat?.ts ?? null
+    untrack(() => {
+      if (periodPick && periodPick.ts !== ts) periodPick = null
+    })
+  })
 
   // Set `true` once the mount-time `getFileState` call below has settled —
   // found a record, found none, or errored, it doesn't matter which; see
@@ -1079,9 +1084,10 @@
       // The saved bad-data marks are gone with the rest (including any a
       // report brought in when it replaced the review).
       initialBadDataMarks = []
-      // So are the arrhythmia ranges.
+      // So are the periods of arrhythmia.
       arrhythmiaRanges = []
       closeRangeEditor()
+      periodPick = null
       clearArrhythmiaRuns(path)
       // Let the automatic on-load run fire again for this channel now that
       // there is nothing persisted to inherit (a report's flags included).
@@ -1299,21 +1305,19 @@
   function handleBeatSelect(beat: WindowBeat) {
     // Choosing another beat ends "keep this one unreviewed" (see below).
     if (beat.ts !== keepUnreviewedTs) keepUnreviewedTs = null
-    // The side panel goes back to the beat: a range being edited closes (a
-    // new one not saved is dropped).
+    // The side panel goes back to the beat: a period being edited closes.
     closeRangeEditor()
     selectedBeat = beat
     reportFocusTs = null
     selectionPersisted = lastPersistedChannel !== activeChannel ? ensureChannelPersisted(activeChannel) : Promise.resolve()
   }
 
-  // ---- Arrhythmia ranges ----------------------------------------------------
+  // ---- Periods of arrhythmia -------------------------------------------------
 
   // Times as the graph shows them (Settings › Appearance › Time format).
   let timeStyle: TimeStyle = $derived(resolveTimeStyle(graphPrefs.timeFormat, detection.duration))
 
   function closeRangeEditor() {
-    rangeDraft = null
     selectedRangeId = null
     rangeError = null
   }
@@ -1327,24 +1331,13 @@
     }, 8000)
   }
 
-  // The graph proposed a range (a drag, two beats clicked, or the new one's
-  // edge moved): the side panel opens on it. A new one keeps what was already
-  // typed into its editor when only its edges move.
-  function handleRangeDraft(span: { start: number; stop: number }) {
-    if (rangeDraft === null) rangeDraftSeq += 1
-    rangeDraft = span
-    selectedRangeId = null
-    rangeError = null
-    openPanel('beat')
-  }
-
   function handleRangeSelect(id: number | null) {
     rangeError = null
     if (id === null) {
       closeRangeEditor()
       return
     }
-    rangeDraft = null
+    periodPick = null
     selectedRangeId = id
     openPanel('beat')
   }
@@ -1358,110 +1351,151 @@
     arrhythmiaRanges = sortRanges(arrhythmiaRanges.map((r) => (r.id === updated.id ? updated : r)))
   }
 
+  // Ticking Period arrhythmia on the selected beat: the graph asks for the
+  // period around it (`savePickedPeriod` once picked).
+  function startPeriodPick() {
+    const beat = selectedBeat
+    if (!beat) return
+    closeRangeEditor()
+    periodPick = { ts: beat.ts }
+  }
+
+  function cancelPeriodPick() {
+    periodPick = null
+  }
+
+  // The period picked around the beat, saved at once with the beat's
+  // categories (Edit opens it to change them, mark it Unsure or add a note).
+  async function savePickedPeriod(span: { start: number; stop: number }) {
+    const pick = periodPick
+    periodPick = null
+    if (!pick) return
+    const beat = selectedBeat?.ts === pick.ts ? selectedBeat : null
+    const flagged = beat ? REASSIGNABLE_CATEGORIES.filter((cat) => beat[cat] === true) : []
+    periodSavingTs = pick.ts
+    try {
+      const result = await addArrhythmiaRange(path, span.start, span.stop, {
+        categories: flagged.length > 0 ? flagged : ['other_arrhythmia'],
+        uncertain: false,
+        note: null,
+      })
+      if (destroyed) return
+      if (result.status !== 'ok' || !result.range || result.error) {
+        showRangeNotice(`Could not save the period: ${result.error ?? 'unknown error'}`)
+        return
+      }
+      const saved = result.range
+      arrhythmiaRanges = sortRanges([...arrhythmiaRanges, saved])
+      showRangeNotice(
+        `Period arrhythmia saved: ${formatTime(saved.start, timeStyle, 2)} – ${formatTime(saved.stop, timeStyle, 2)}`,
+        () => void deleteRanges([saved.id]),
+      )
+    } finally {
+      if (!destroyed) periodSavingTs = null
+    }
+  }
+
   async function saveRange(fields: ArrhythmiaRangeFields) {
-    if (rangeBusy) return
+    const range = selectedRange
+    if (rangeBusy || !range) return
     rangeBusy = true
     rangeError = null
     try {
-      const draft = rangeDraft
-      if (draft) {
-        const result = await addArrhythmiaRange(path, draft.start, draft.stop, fields)
-        if (destroyed) return
-        if (result.status !== 'ok' || !result.range || result.error) {
-          rangeError = result.error ?? 'Could not save the range'
-          return
-        }
-        const saved = result.range
-        arrhythmiaRanges = sortRanges([...arrhythmiaRanges, saved])
-        const now = rangeDraft
-        if (now !== null) {
-          // Still on screen: it shows as saved now. An edge moved while it
-          // was being saved moves the saved range too (saving the new one
-          // again would make a second range).
-          rangeDraft = null
-          selectedRangeId = saved.id
-          if (now !== draft && (now.start !== saved.start || now.stop !== saved.stop)) {
-            void resizeRange(saved.id, now.start, now.stop)
-          }
-        }
-        showRangeNotice('Arrhythmia range saved')
-      } else if (selectedRange) {
-        const id = selectedRange.id
-        const result = await updateArrhythmiaRange(path, id, fields)
-        if (destroyed) return
-        if (result.status !== 'ok' || !result.range || result.error) {
-          rangeError = result.error ?? 'Could not save the range'
-          return
-        }
-        replaceRange(result.range)
-        showRangeNotice('Arrhythmia range saved')
+      const result = await updateArrhythmiaRange(path, range.id, fields)
+      if (destroyed) return
+      if (result.status !== 'ok' || !result.range || result.error) {
+        rangeError = result.error ?? 'Could not save the period'
+        return
       }
+      replaceRange(result.range)
+      showRangeNotice('Period arrhythmia saved')
     } finally {
       if (!destroyed) rangeBusy = false
     }
   }
 
-  // An edge of the selected range was dragged onto another beat.
+  // An edge of the selected period was dragged onto another beat.
   async function resizeRange(id: number, start: number, stop: number) {
     rangeError = null
     const result = await updateArrhythmiaRange(path, id, { start, stop })
     if (destroyed) return
     if (result.status !== 'ok' || !result.range || result.error) {
-      rangeError = result.error ?? 'Could not move the range'
+      rangeError = result.error ?? 'Could not move the period'
       return
     }
     replaceRange(result.range)
   }
 
-  async function deleteRange(id: number) {
-    const range = arrhythmiaRanges.find((r) => r.id === id)
-    if (!range || rangeBusy) return
+  // Deletes periods (the one open, or those a beat lies in when Period
+  // arrhythmia is unticked), with Undo.
+  async function deleteRanges(ids: number[]) {
+    const ranges = arrhythmiaRanges.filter((r) => ids.includes(r.id))
+    if (ranges.length === 0 || rangeBusy) return
     rangeBusy = true
     rangeError = null
     try {
-      const result = await deleteArrhythmiaRange(path, id)
-      if (destroyed) return
-      if (result.status !== 'ok' || result.error) {
-        rangeError = result.error ?? 'Could not delete the range'
-        return
+      const gone: ArrhythmiaRange[] = []
+      let failure: string | null = null
+      for (const range of ranges) {
+        const result = await deleteArrhythmiaRange(path, range.id)
+        if (destroyed) return
+        if (result.status !== 'ok' || result.error) {
+          failure = result.error ?? 'Could not delete the period'
+          break
+        }
+        gone.push(range)
       }
-      arrhythmiaRanges = arrhythmiaRanges.filter((r) => r.id !== id)
-      if (selectedRangeId === id) closeRangeEditor()
-      showRangeNotice('Arrhythmia range deleted', () => void restoreRange(range))
+      if (gone.length > 0) {
+        const goneIds = new Set(gone.map((r) => r.id))
+        arrhythmiaRanges = arrhythmiaRanges.filter((r) => !goneIds.has(r.id))
+        if (selectedRangeId !== null && goneIds.has(selectedRangeId)) closeRangeEditor()
+      }
+      const undo = gone.length > 0 ? () => void restoreRanges(gone) : undefined
+      if (failure) {
+        if (rangeEditing) rangeError = failure
+        else showRangeNotice(failure, undo)
+      } else {
+        showRangeNotice(gone.length === 1 ? 'Period arrhythmia deleted' : `${gone.length} periods deleted`, undo)
+      }
     } finally {
       if (!destroyed) rangeBusy = false
     }
   }
 
-  // Undo of a deletion: the same range again (dated now, as a new one).
-  async function restoreRange(range: ArrhythmiaRange) {
+  // Undo of a deletion: the same periods again (dated now, as new ones).
+  async function restoreRanges(ranges: ArrhythmiaRange[]) {
     rangeNotice = null
-    const result = await addArrhythmiaRange(path, range.start, range.stop, {
-      categories: range.categories,
-      uncertain: range.uncertain,
-      note: range.note,
-    })
-    if (destroyed) return
-    if (result.status !== 'ok' || !result.range || result.error) {
-      showRangeNotice(`Could not bring the range back: ${result.error ?? 'unknown error'}`)
-      return
+    const back: ArrhythmiaRange[] = []
+    let failure: string | null = null
+    for (const range of ranges) {
+      const result = await addArrhythmiaRange(path, range.start, range.stop, {
+        categories: range.categories,
+        uncertain: range.uncertain,
+        note: range.note,
+      })
+      if (destroyed) return
+      if (result.status !== 'ok' || !result.range || result.error) {
+        failure = result.error ?? 'unknown error'
+        break
+      }
+      back.push(result.range)
     }
-    arrhythmiaRanges = sortRanges([...arrhythmiaRanges, result.range])
-    showRangeNotice('Arrhythmia range restored')
+    if (back.length > 0) arrhythmiaRanges = sortRanges([...arrhythmiaRanges, ...back])
+    showRangeNotice(
+      failure
+        ? `Could not bring the period back: ${failure}`
+        : back.length === 1
+          ? 'Period arrhythmia restored'
+          : `${back.length} periods restored`,
+    )
   }
 
-  // How many beats a range holds, from the saved beats of the whole file
+  // How many beats a period holds, from the saved beats of the whole file
   // (`flaggedBeats` only has the flagged ones): asked of the graph, which
   // holds what is on screen; null when that does not cover it.
   function rangeBeats(span: { start: number; stop: number }): number | null {
     return graph?.beatsIn(span.start, span.stop) ?? null
   }
-
-  // A new range starts with what the detector flagged inside it ticked.
-  let rangeSuggestion = $derived.by(() => {
-    const draft = rangeDraft
-    return draft ? suggestedRangeCategories(flaggedBeats ?? [], draft.start, draft.stop) : []
-  })
 
   // ---- Marking beats reviewed ---------------------------------------------
   // A beat counts as reviewed (looked at, no decision yet) once it has been
@@ -2154,7 +2188,7 @@
         <strong>{formatEditTime(previousVersion.saved_at)}</strong>
         ({previousVersion.beats.toLocaleString()} beats, {previousVersion.reviewed.toLocaleString()} reviewed,
         {previousVersion.bad_data_marks} bad-data {previousVersion.bad_data_marks === 1 ? 'range' : 'ranges'}{#if previousVersion.arrhythmia_ranges},
-          {plural(previousVersion.arrhythmia_ranges, 'arrhythmia range')}{/if}{#if previousVersion.channel},
+          {plural(previousVersion.arrhythmia_ranges, 'arrhythmia period')}{/if}{#if previousVersion.channel},
           on {channelLabel(fileRow, previousVersion.channel)}{/if}), so it opened without it. Continue that review if
         the recording's data did not change (for example, it was only re-saved).
       </span>
@@ -2299,7 +2333,7 @@
             This removes the saved review of this recording ({saved.beats.toLocaleString()} beats,
             {saved.reviewed.toLocaleString()} reviewed, {saved.bad_data_marks} bad-data
             {saved.bad_data_marks === 1 ? 'range' : 'ranges'}{#if saved.arrhythmia_ranges},
-              {plural(saved.arrhythmia_ranges, 'arrhythmia range')}{/if}) and detects beats again from scratch.
+              {plural(saved.arrhythmia_ranges, 'arrhythmia period')}{/if}) and detects beats again from scratch.
           </p>
           <p>A backup is kept for 7 days: <em>Restore backup</em> in the Graph &amp; data panel brings it back.</p>
         {/snippet}
@@ -2316,7 +2350,7 @@
         Your review now comes from <strong>{replaceNotice.reportName}</strong>:
         {plural(replaceNotice.beats, 'beat')}, {replaceNotice.reviewed.toLocaleString()} reviewed,
         {plural(replaceNotice.badDataMarks, 'bad-data range')}{#if replaceNotice.arrhythmiaRanges},
-          {plural(replaceNotice.arrhythmiaRanges, 'arrhythmia range')}{/if}.
+          {plural(replaceNotice.arrhythmiaRanges, 'arrhythmia period')}{/if}.
         {#if replaceNotice.skippedOutside > 0}
           {plural(replaceNotice.skippedOutside, 'report beat')} outside the recording were left out.
         {/if}
@@ -2359,7 +2393,7 @@
         Backup restored: your review from <strong>{formatEditTime(restoreNotice.restored.created_at)}</strong> is back
         ({plural(restoreNotice.restored.beats, 'beat')}, {restoreNotice.restored.reviewed.toLocaleString()} reviewed,
         {plural(restoreNotice.restored.bad_data_marks, 'bad-data range')}{#if restoreNotice.restored.arrhythmia_ranges},
-          {plural(restoreNotice.restored.arrhythmia_ranges, 'arrhythmia range')}{/if}).
+          {plural(restoreNotice.restored.arrhythmia_ranges, 'arrhythmia period')}{/if}).
         {#if restoreNotice.kept}
           The review it replaced is now the backup, kept until
           <strong>{formatDate(restoreNotice.kept.expires_at)}</strong> ({plural(restoreNotice.kept.days, 'day')}).
@@ -2428,32 +2462,31 @@
             beforeBeatChange={guardBeatChange}
             {arrhythmiaRanges}
             {selectedRangeId}
-            {rangeDraft}
-            onRangeDraft={handleRangeDraft}
+            periodPickTs={periodPick?.ts ?? null}
+            onPeriodPicked={(span) => void savePickedPeriod(span)}
+            onPeriodPickCancel={cancelPeriodPick}
             onRangeSelect={handleRangeSelect}
             onRangeResize={(id, start, stop) => void resizeRange(id, start, stop)}
-            onRangeDelete={(id) => void deleteRange(id)}
+            onRangeDelete={(id) => void deleteRanges([id])}
           />
         {/key}
       {/if}
     </div>
 
     {#snippet rangeEditor()}
-      {@const span = rangeDraft ?? selectedRange}
-      {#if span}
-        {#key rangeDraft ? `draft-${rangeDraftSeq}` : `range-${selectedRangeId}`}
+      {#if selectedRange}
+        {@const range = selectedRange}
+        {#key range.id}
           <ArrhythmiaRangePanel
-            range={rangeDraft ? null : selectedRange}
-            {span}
-            beats={rangeBeats(span)}
-            suggested={rangeSuggestion}
+            {range}
+            beats={rangeBeats(range)}
             {timeStyle}
             busy={rangeBusy}
             error={rangeError}
             onSave={(fields) => void saveRange(fields)}
-            onDelete={selectedRange ? () => selectedRange && void deleteRange(selectedRange.id) : undefined}
+            onDelete={() => void deleteRanges([range.id])}
             onClose={closeRangeEditor}
-            onShow={() => graph?.showRange(span.start, span.stop)}
+            onShow={() => graph?.showRange(range.start, range.stop)}
           />
         {/key}
       {/if}
@@ -2473,51 +2506,36 @@
       {/if}
     {/snippet}
 
-    <!-- Under the selected beat's controls: the ranges it lies in, and a way
-         to start a new range at it (the next beat clicked ends it). -->
-    {#snippet beatRanges(beat: WindowBeat)}
-      {@const inside = rangesAt(arrhythmiaRanges, beat.ts)}
-      <div class="beat-ranges" data-testid="beat-ranges">
-        {#each inside as range (range.id)}
-          <button
-            type="button"
-            class="beat-range-chip"
-            data-testid="beat-range-chip"
-            title={`Open the arrhythmia range ${formatTime(range.start, timeStyle, 2)} – ${formatTime(range.stop, timeStyle, 2)}`}
-            onclick={() => openRange(range)}
-          >
-            <Icon name="range" size={12} />
-            <span>In range: {rangeCategoryText(range.categories)}{range.uncertain ? ' (unsure)' : ''}</span>
-          </button>
-        {/each}
-        <button
-          type="button"
-          class="btn btn-sm"
-          data-testid="start-range-button"
-          title="Starts an arrhythmia range at this beat: click the episode's last beat on the graph to end it"
-          onclick={() => graph?.startRangeFrom(beat.ts)}
-        >
-          <Icon name="range" size={14} /> Start a range at this beat
-        </button>
-      </div>
+    <!-- The selected beat: what a loaded report says of it, and its review
+         (with the periods of arrhythmia it lies in). -->
+    {#snippet beatDetails(beat: WindowBeat)}
+      {#if reportLoaded}
+        <ReportBeatInfo {path} ts={beat.ts} refreshToken={reportRefreshToken} />
+      {/if}
+      <BeatCategoryPanel
+        {path}
+        {beat}
+        onUpdated={handleCategoryUpdated}
+        onTouched={handleBeatTouched}
+        onDeleted={handleBeatDeleted}
+        periods={rangesAt(arrhythmiaRanges, beat.ts)}
+        periodPicking={periodPick?.ts === beat.ts}
+        periodSaving={periodSavingTs === beat.ts}
+        periodBusy={periodSavingTs !== null || rangeBusy}
+        onPeriodStart={startPeriodPick}
+        onPeriodCancel={cancelPeriodPick}
+        onPeriodRemove={(ids) => void deleteRanges(ids)}
+        onPeriodOpen={openRange}
+      />
     {/snippet}
 
     {#snippet focusOverlay()}
+      {@render rangeNoticeBar()}
       {#if rangeEditing}
         {@render rangeEditor()}
       {:else if selectedBeat && !persistPending && !(persistError && lastPersistedChannel !== activeChannel)}
         {#key selectedBeat.ts}
-          {#if reportLoaded}
-            <ReportBeatInfo {path} ts={selectedBeat.ts} refreshToken={reportRefreshToken} />
-          {/if}
-          <BeatCategoryPanel
-            {path}
-            beat={selectedBeat}
-            onUpdated={handleCategoryUpdated}
-            onTouched={handleBeatTouched}
-            onDeleted={handleBeatDeleted}
-          />
-          {@render beatRanges(selectedBeat)}
+          {@render beatDetails(selectedBeat)}
         {/key}
       {:else}
         <p class="text-muted">Preparing review data…</p>
@@ -2550,7 +2568,7 @@
               data-testid="panel-tab-beat"
               onclick={() => (panelTab = 'beat')}
             >
-              {rangeEditing ? 'Range' : 'Beat'}
+              {rangeEditing ? 'Period' : 'Beat'}
             </button>
             <button
               type="button"
@@ -2601,9 +2619,11 @@
           aria-labelledby="review-panel-tab-beat"
           hidden={panelTab !== 'beat'}
         >
-          {@render rangeNoticeBar()}
+          {#if !focusMode}
+            {@render rangeNoticeBar()}
+          {/if}
           {#if rangeEditing && focusMode}
-            <p class="text-muted" data-testid="range-panel-in-focus">The range is shown on the graph in focus mode.</p>
+            <p class="text-muted" data-testid="range-panel-in-focus">The period is shown on the graph in focus mode.</p>
           {:else if rangeEditing}
             {@render rangeEditor()}
           {:else if selectedBeat === null}
@@ -2673,17 +2693,7 @@
             <p class="text-muted" data-testid="beat-panel-in-focus">Beat details are shown on the graph in focus mode.</p>
           {:else}
             {#key selectedBeat.ts}
-              {#if reportLoaded}
-                <ReportBeatInfo {path} ts={selectedBeat.ts} refreshToken={reportRefreshToken} />
-              {/if}
-              <BeatCategoryPanel
-                {path}
-                beat={selectedBeat}
-                onUpdated={handleCategoryUpdated}
-                onTouched={handleBeatTouched}
-                onDeleted={handleBeatDeleted}
-              />
-              {@render beatRanges(selectedBeat)}
+              {@render beatDetails(selectedBeat)}
             {/key}
           {/if}
         </div>
@@ -2898,12 +2908,12 @@
         </section>
 
         <section class="panel-section" class:flash={flashSection === 'ranges'} data-section="ranges">
-          <h3 class="panel-section-title">Arrhythmia ranges</h3>
+          <h3 class="panel-section-title">Period arrhythmia</h3>
           {#if arrhythmiaRanges.length === 0}
             <p class="panel-note" data-testid="arrhythmia-ranges-empty">
-              None marked. An episode (a run of premature beats, bigeminy, a pause...) can be marked from its first
-              beat to its last: <em>Arrhythmia range</em> under the graph (<kbd>E</kbd>), or <em>Start a range at
-              this beat</em> on a selected beat.
+              None marked. To mark a period (a run of premature beats, bigeminy, a pause...), mark a beat in it
+              <em>Arrhythmia</em>, tick <em>Period arrhythmia</em> in its categories, then select the period on the
+              graph.
             </p>
           {:else}
             <ul class="range-list" data-testid="arrhythmia-ranges-list">
@@ -3574,38 +3584,6 @@
 
   .range-notice span {
     flex: 1;
-  }
-
-  .beat-ranges {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--space-1);
-    margin-top: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--color-border);
-  }
-
-  .beat-range-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    max-width: 100%;
-    padding: 2px var(--space-2);
-    border: 1px solid var(--color-range-stroke, #4f46e5);
-    border-radius: 999px;
-    background: var(--color-range-fill, rgba(79, 70, 229, 0.1));
-    color: inherit;
-    font: inherit;
-    font-size: var(--font-size-sm);
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .beat-range-chip span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .range-list {

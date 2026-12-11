@@ -1,19 +1,16 @@
-// Arrhythmia ranges: episodes the reviewer marks from one beat to another (a
-// run of premature beats, bigeminy, a bradycardia episode, a stretch of
-// dropped beats...). A range notes the rhythm over that time, like a rhythm
-// annotation in an annotated ECG database; the beats inside keep their own
-// labels, since not every beat of an episode is abnormal (bigeminy alternates
-// normal and premature beats).
+// Arrhythmia ranges, shown as "Period arrhythmia": episodes the reviewer marks
+// from one beat to another around an Arrhythmia beat (a run of premature
+// beats, bigeminy, a bradycardia episode, a stretch of dropped beats...). A
+// period notes the rhythm over that time, like a rhythm annotation in an
+// annotated ECG database; the beats inside keep their own labels, since not
+// every beat of an episode is abnormal (bigeminy alternates normal and
+// premature beats).
 
 import type { ArrhythmiaRange } from './api/types'
 import { CATEGORY_LABELS, REASSIGNABLE_CATEGORIES, type ReassignableCategory } from './categories'
 
 // The backend refuses a longer note (ARRHYTHMIA_RANGE_NOTE_MAX_LENGTH).
 export const RANGE_NOTE_MAX_LENGTH = 2000
-
-function isCategory(name: string): name is ReassignableCategory {
-  return (REASSIGNABLE_CATEGORIES as readonly string[]).includes(name)
-}
 
 /** The known categories among `names`, in the usual order. */
 export function orderedCategories(names: Iterable<string>): ReassignableCategory[] {
@@ -80,21 +77,4 @@ export function countBeatsIn(ts: readonly number[], start: number, stop: number)
     if (value >= start) count += 1
   }
   return count
-}
-
-/**
- * What the detector flagged between `start` and `stop` (beats it flagged and
- * nobody overruled), as categories to suggest for a new range there.
- */
-export function suggestedRangeCategories(
-  flagged: readonly { ts: number; category: string; status: string }[],
-  start: number,
-  stop: number,
-): ReassignableCategory[] {
-  const found = new Set<string>()
-  for (const beat of flagged) {
-    if (beat.ts < start || beat.ts > stop || beat.status === 'rejected') continue
-    if (isCategory(beat.category)) found.add(beat.category)
-  }
-  return orderedCategories(found)
 }

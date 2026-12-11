@@ -13,15 +13,13 @@
   import { formatTime, type TimeStyle } from '../../lib/timeFormat'
   import Icon from '../shared/Icon.svelte'
 
-  // The editor of one arrhythmia range (an episode from one beat to another):
-  // its categories (at least one), an Unsure mark and a note. A new range is
-  // only saved when the technician says so. The parent keys this component on
-  // the range (or the new one), so its fields start from what is saved.
+  // The editor of one period of arrhythmia (an arrhythmia range, from one
+  // beat to another): its categories (at least one), an Unsure mark and a
+  // note. The parent keys this component on the period, so its fields start
+  // from what is saved.
   let {
     range,
-    span,
     beats,
-    suggested = [],
     timeStyle,
     busy = false,
     error = null,
@@ -30,29 +28,25 @@
     onClose,
     onShow,
   }: {
-    // The saved range; null for a new one, which has only its `span`.
-    range: ArrhythmiaRange | null
-    span: { start: number; stop: number }
+    range: ArrhythmiaRange
     // How many beats it holds, when known.
     beats: number | null
-    // A new range: what the detector flagged inside it, ticked to start with.
-    suggested?: readonly string[]
     timeStyle: TimeStyle
     busy?: boolean
     error?: string | null
     onSave: (fields: ArrhythmiaRangeFields) => void
-    onDelete?: () => void
+    onDelete: () => void
     onClose: () => void
-    // Brings the range into view on the graph.
+    // Brings the period into view on the graph.
     onShow: () => void
   } = $props()
 
   const uid = $props.id()
 
   const initial = untrack(() => ({
-    categories: orderedCategories(range ? range.categories : suggested),
-    uncertain: range?.uncertain ?? false,
-    note: range?.note ?? '',
+    categories: orderedCategories(range.categories),
+    uncertain: range.uncertain,
+    note: range.note ?? '',
   }))
   let chosen: ReassignableCategory[] = $state(initial.categories)
   let uncertain: boolean = $state(initial.uncertain)
@@ -60,8 +54,7 @@
   let confirmingDelete: boolean = $state(false)
 
   let dirty = $derived(
-    range === null ||
-      orderedCategories(range.categories).join(',') !== chosen.join(',') ||
+    orderedCategories(range.categories).join(',') !== chosen.join(',') ||
       range.uncertain !== uncertain ||
       (range.note ?? '') !== note.trim(),
   )
@@ -79,8 +72,8 @@
   }
 
   function handleNoteKeydown(event: KeyboardEvent) {
-    // Esc leaves the note instead of closing the range (the graph's Esc would
-    // drop a new one with everything typed into it).
+    // Esc leaves the note instead of closing the period (the graph's Esc
+    // would close it, with what was typed not saved).
     if (event.key === 'Escape') {
       event.stopPropagation()
       ;(event.currentTarget as HTMLElement).blur()
@@ -94,21 +87,21 @@
 <section class="range-panel" data-testid="range-panel" aria-labelledby={`${uid}-title`}>
   <header class="range-panel-header">
     <span class="range-swatch" aria-hidden="true"></span>
-    <h3 class="range-panel-title" id={`${uid}-title`}>{range ? 'Arrhythmia range' : 'New arrhythmia range'}</h3>
-    <button type="button" class="icon-btn" data-testid="range-close" aria-label="Close the range" title="Close (Esc)" onclick={onClose}>
+    <h3 class="range-panel-title" id={`${uid}-title`}>Period arrhythmia</h3>
+    <button type="button" class="icon-btn" data-testid="range-close" aria-label="Close the period" title="Close (Esc)" onclick={onClose}>
       <Icon name="x" size={14} />
     </button>
   </header>
 
   <p class="range-span" data-testid="range-span">
-    <span>{formatTime(span.start, timeStyle, 3)} – {formatTime(span.stop, timeStyle, 3)}</span>
+    <span>{formatTime(range.start, timeStyle, 3)} – {formatTime(range.stop, timeStyle, 3)}</span>
     <span class="text-muted">
-      · {formatDuration(span.stop - span.start)}{#if beats !== null}&nbsp;· {beats} beats{/if}
+      · {formatDuration(range.stop - range.start)}{#if beats !== null}&nbsp;· {beats} beats{/if}
     </span>
     <button type="button" class="range-show" data-testid="range-show" onclick={onShow}>Show</button>
   </p>
   <p class="range-hint">
-    From one beat to another. The beats inside keep their own labels: the range notes the rhythm over this
+    From one beat to another. The beats inside keep their own labels: the period notes the rhythm over this
     stretch.
   </p>
 
@@ -134,7 +127,7 @@
 
   <label class="range-unsure">
     <input type="checkbox" bind:checked={uncertain} data-testid="range-uncertain" />
-    Unsure about this range
+    Unsure about this period
   </label>
 
   <label class="range-note-label" for={`${uid}-note`}>Note <span class="text-muted">(optional)</span></label>
@@ -149,10 +142,10 @@
     onkeydown={handleNoteKeydown}
   ></textarea>
 
-  {#if range?.created_at || (range?.updated_at && changedAfter(range.created_at, range.updated_at))}
+  {#if range.created_at || (range.updated_at && changedAfter(range.created_at, range.updated_at))}
     <p class="range-dates" data-testid="range-dates">
-      {#if range?.created_at}<span>Marked {formatEditTime(range.created_at)}</span>{/if}
-      {#if range?.updated_at && changedAfter(range.created_at, range.updated_at)}
+      {#if range.created_at}<span>Marked {formatEditTime(range.created_at)}</span>{/if}
+      {#if range.updated_at && changedAfter(range.created_at, range.updated_at)}
         <span>Changed {formatEditTime(range.updated_at)}</span>
       {/if}
     </p>
@@ -164,34 +157,28 @@
 
   <div class="range-actions">
     <button type="button" class="btn btn-sm btn-primary" data-testid="range-save-button" disabled={!canSave} onclick={save}>
-      {busy ? 'Saving…' : range ? 'Save changes' : 'Save range'}
+      {busy ? 'Saving…' : 'Save changes'}
     </button>
-    <button type="button" class="btn btn-sm" data-testid="range-cancel-button" onclick={onClose}>
-      {range ? 'Close' : 'Discard'}
-    </button>
-    {#if range && onDelete}
-      {#if confirmingDelete}
-        <span class="range-delete-confirm">
-          <button type="button" class="btn btn-sm btn-danger" data-testid="range-delete-confirm" disabled={busy} onclick={onDelete}>
-            Delete range
-          </button>
-          <button type="button" class="btn btn-sm" onclick={() => (confirmingDelete = false)}>Keep</button>
-        </span>
-      {:else}
-        <button
-          type="button"
-          class="btn btn-sm range-delete"
-          data-testid="range-delete-button"
-          onclick={() => (confirmingDelete = true)}
-        >
-          <Icon name="trash" size={14} /> Delete
+    <button type="button" class="btn btn-sm" data-testid="range-cancel-button" onclick={onClose}>Close</button>
+    {#if confirmingDelete}
+      <span class="range-delete-confirm">
+        <button type="button" class="btn btn-sm btn-danger" data-testid="range-delete-confirm" disabled={busy} onclick={onDelete}>
+          Delete period
         </button>
-      {/if}
+        <button type="button" class="btn btn-sm" onclick={() => (confirmingDelete = false)}>Keep</button>
+      </span>
+    {:else}
+      <button
+        type="button"
+        class="btn btn-sm range-delete"
+        data-testid="range-delete-button"
+        onclick={() => (confirmingDelete = true)}
+      >
+        <Icon name="trash" size={14} /> Delete
+      </button>
     {/if}
   </div>
-  <p class="range-hint">
-    In range mode (<kbd>E</kbd>), drag either edge of the range on the graph to move it to another beat.
-  </p>
+  <p class="range-hint">Drag either edge of the period on the graph to move it to another beat.</p>
 </section>
 
 <style>
