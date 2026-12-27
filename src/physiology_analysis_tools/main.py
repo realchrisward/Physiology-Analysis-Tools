@@ -798,23 +798,21 @@ class MainWindow(QtWidgets.QMainWindow):
                 importlib.reload(heartbeat_detection)
             except:
                 importlib.reload(heartbeat_detection)
-        # self.voltage_column = self.listWidget_Signals.currentItem().text()
-
-        # self.time_column = self.comboBox_time_column.currentText()
         # print(f'beat if {self.beat_markers}')
         if self.beat_markers is not None:
             # print('beat_markers already exist')
             self.graph.removeItem(self.beat_markers)
         self.beat_markers = None
 
-        print(f"searching for beats in {self.voltage_column} by self.time_column")
-
+        beat_channel = self.listWidget_Signals.currentItem().text()
         self.beat_df = heartbeat_detection.beatcaller(
             self.data,
             time_column=self.comboBox_time_column.currentText(),
-            voltage_column=self.listWidget_Signals.currentItem().text(),
+            voltage_column=beat_channel,
             **self.beat_settings.__dict__,
         ).reset_index(drop=True)
+        # Keep the selection with the results even if the user changes channels.
+        self.beat_df.attrs["beat_channel"] = beat_channel
 
         self.beat_markers = self.add_plot(
             source=self.beat_df,
@@ -855,13 +853,20 @@ class MainWindow(QtWidgets.QMainWindow):
             self.graph.removeItem(self.current_arrhythmia)
         self.current_arrhythmia = None
 
+        channel = self.listWidget_Signals.currentItem().text()
+        method = self.comboBox_arr_method.currentText()
         self.beat_df = arrhythmia_detection.call_arrhythmias(
             self.beat_df,
             self.arrhythmia_settings,
             signals=self.filtered_data,
-            selected_signal=self.listWidget_Signals.currentItem().text(),
+            selected_signal=channel,
             selected_time=self.comboBox_time_column.currentText(),
-            arr_methods=self.comboBox_arr_method.currentText(),
+            arr_methods=method,
+        )
+        self.beat_df.attrs["arrhythmia_method"] = method
+        # Heuristics use the existing beat intervals without reading a second signal.
+        self.beat_df.attrs["arrhythmia_channel"] = (
+            channel if method in ("Unsupervised", "Both") else None
         )
 
         self.arrhythmia_only_df = self.beat_df[
@@ -1020,17 +1025,26 @@ class MainWindow(QtWidgets.QMainWindow):
                 'main_version': __version__,
                 'heartbeat_version': heartbeat_detection.__version__,
                 'arrhythmia_version': arrhythmia_detection.__version__,
-                'ml_version':ml_tools.__version__
+                'ml_version': ml_tools.__version__,
+                'beat_channel': self.beat_df.attrs.get("beat_channel"),
+                'arrhythmia_channel': self.beat_df.attrs.get("arrhythmia_channel"),
+                'arrhythmia_method': self.beat_df.attrs.get("arrhythmia_method"),
             },
             index=[0]
         )
 
-        print(output_path)
-        writer = pandas.ExcelWriter(output_path, engine="xlsxwriter")
-        self.beat_df.to_excel(writer, sheet_name="beats", index=False)
-        bad_data_df.to_excel(writer, sheet_name="bad_data_marks", index=False)
-        settings_df.to_excel(writer, sheet_name="settings", index=False)
-        writer.close()
+        # Write file-supplied labels literally and let XlsxWriter handle blank cells.
+        def write_setting_text(sheet, row, col, text, cell_format=None):
+            if text:
+                return sheet.write_string(row, col, text, cell_format)
+            return None
+
+        with pandas.ExcelWriter(output_path, engine="xlsxwriter") as writer:
+            self.beat_df.to_excel(writer, sheet_name="beats", index=False)
+            bad_data_df.to_excel(writer, sheet_name="bad_data_marks", index=False)
+            settings_sheet = writer.book.add_worksheet("settings")
+            settings_sheet.add_write_handler(str, write_setting_text)
+            settings_df.to_excel(writer, sheet_name="settings", index=False)
         print("finished")
 
     def action_Edit_Settings(self):
